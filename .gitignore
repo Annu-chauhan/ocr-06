@@ -17,3 +17,14 @@ data/uploads/**
 # Benchmark references describe your own documents; editor-specific config
 data/ground_truth/
 .amazonq/
+
+# Security hardening (audit 2026-12-09): env variants, documents, logs, dumps, generated tables
+.env.*
+!.env.example
+*.pdf
+*.log
+*.rdb
+*.db
+*.sqlite
+*.csv
+*.xlsx

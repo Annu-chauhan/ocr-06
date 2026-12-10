@@ -212,7 +212,7 @@ after ~48 min; Redis down all of 2026-12-03 because Docker Desktop was not runni
   **192 passed**, stress unit tests **47 passed**.
 
 ### OCR quality: unreliable-OCR handling (P1) and OCR configurability (P2) (approved 2026-12-07)
-- **Diagnosis** (DOC_effa39f1f025, "Kirty_Algorithm_Assignment.pdf", read-only): all 3 pages are correctly SCANNED
+- **Diagnosis** (DOC_effa39f1f025, "handwritten assignment (TC2)", read-only): all 3 pages are correctly SCANNED
   phone scans (OKEN Scanner, ~240–316 effective DPI, upright, clean) of **handwritten cursive** on ruled paper.
   Tesseract reads printed text only: page 2 mean word confidence 34, CER ≈ 0.61, WER ≈ 0.94. Nine PSM/DPI/
   threshold/denoise variants all stayed at WER ≥ 0.9. No encoding problem (no U+FFFD stored). The pipeline then
