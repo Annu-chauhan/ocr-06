@@ -1,0 +1,24 @@
+# NOTE (Windows): Smart App Control blocks unsigned native DLLs that have no
+# reputation yet (e.g. pymupdf 2.2, pandas 3.1, numpy 2.4 at time of setup).
+# The versions below are pinned to builds verified to load on this machine.
+
+# Runtime
+pymupdf==1.24.14       # PDF open/validate, metadata, page detection, text+layout, page rasterisation for OCR
+pdfplumber>=0.11       # digital table extraction (pypdfium2 rendering is NOT used)
+pydantic>=2.7          # data contracts + LLM response validation
+pydantic-settings>=2.3 # typed configuration from env / .env
+pytesseract>=0.3.10    # Tesseract OCR wrapper (requires Tesseract binary)
+Pillow>=10.3           # image handoff to Tesseract + light preprocessing
+numpy==2.1.3           # pinned for pandas (see note)
+pandas==2.2.3          # tabular transformation, CSV/Excel output
+openpyxl>=3.1          # Excel writer engine for pandas
+redis>=5.0             # classification cache (cache-aside)
+
+# Upload UI / API (pure-Python packages; plain uvicorn without native extras)
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9  # multipart file uploads
+
+# Development
+httpx>=0.27            # required by FastAPI's TestClient
+pytest>=8.2

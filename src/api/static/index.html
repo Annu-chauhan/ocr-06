@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDF Document Intelligence</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css?v=20261209g">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">▤</span>
+      <div>
+        <h1>PDF Document Intelligence</h1>
+        <p class="sub">Local pipeline · OCR · layout · rules + LLM · validation</p>
+      </div>
+    </div>
+    <nav class="topnav" aria-label="Views">
+      <a href="#/" data-view="home">Documents</a>
+      <a href="#/dashboard" data-view="dashboard">KPI dashboard</a>
+      <a href="#/evaluation" data-view="evaluation">Model Evaluation &amp; Benchmarking</a>
+      <a href="#/privacy" data-view="privacy">Privacy &amp; security</a>
+    </nav>
+    <div id="health" class="health" aria-live="polite"><span class="pill muted">checking services…</span></div>
+  </header>
+
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <form id="login-form" method="dialog">
+      <h2 id="login-title">Sign in</h2>
+      <p class="note">This server requires an access token (PDFI_API_AUTH_TOKEN). It is sent once and kept in an HttpOnly cookie.</p>
+      <input id="login-token" type="password" autocomplete="current-password" aria-label="Access token" required>
+      <p id="login-error" class="error" hidden></p>
+      <button class="btn primary" type="submit">Sign in</button>
+    </form>
+  </dialog>
+
+  <section id="view-review" class="view" hidden></section>
+  <section id="view-dashboard" class="view" hidden></section>
+  <section id="view-privacy" class="view" hidden></section>
+  <section id="view-evaluation" class="view" hidden></section>
+
+  <main id="view-home" class="layout view">
+    <aside class="sidebar">
+      <section class="card">
+        <h2>Upload PDF</h2>
+        <form id="upload-form">
+          <label id="dropzone" class="dropzone" for="file-input">
+            <input id="file-input" type="file" accept="application/pdf,.pdf" hidden>
+            <span class="dz-icon" aria-hidden="true">⇪</span>
+            <span id="dz-text">Drop a PDF here or <u>browse</u></span>
+            <span id="dz-limit" class="hint"></span>
+          </label>
+          <label class="check"><input id="reprocess" type="checkbox"> Reprocess if already processed</label>
+          <button id="upload-btn" type="submit" class="btn primary" disabled>Upload &amp; process</button>
+          <p id="upload-error" class="error" role="alert" hidden></p>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Uploaded documents</h2><button id="refresh-docs" class="btn ghost small" type="button">Refresh</button></div>
+        <ul id="doc-list" class="doc-list"><li class="hint">No uploads yet.</li></ul>
+      </section>
+    </aside>
+
+    <section class="content">
+      <section id="progress-card" class="card" hidden>
+        <div class="card-head">
+          <h2>Processing <span id="progress-file" class="muted"></span></h2>
+          <span id="job-status" class="pill"></span>
+        </div>
+        <ol id="stages" class="stages"></ol>
+        <p id="job-error" class="error" hidden></p>
+      </section>
+
+      <section id="empty-state" class="card empty">
+        <h2>No document selected</h2>
+        <p>Upload a PDF (digital, scanned or mixed). Its real processing status and extracted results will appear here.</p>
+      </section>
+
+      <section id="results" class="card" hidden>
+        <div class="card-head">
+          <div>
+            <h2 id="res-title"></h2>
+            <p id="res-sub" class="muted mono"></p>
+          </div>
+          <div class="head-actions">
+            <a id="open-review" class="btn small primary" href="#/" hidden>Side-by-side review</a>
+            <span id="res-status" class="pill"></span>
+          </div>
+        </div>
+        <nav class="tabs" role="tablist">
+          <button role="tab" data-tab="overview" class="active">Overview</button>
+          <button role="tab" data-tab="pages">Pages</button>
+          <button role="tab" data-tab="structured">Structured</button>
+          <button role="tab" data-tab="text">Text</button>
+          <button role="tab" data-tab="elements">Classification</button>
+          <button role="tab" data-tab="review">Review</button>
+          <button role="tab" data-tab="downloads">Downloads</button>
+        </nav>
+        <div id="tab-overview" class="tab"></div>
+        <div id="tab-pages" class="tab" hidden></div>
+        <div id="tab-structured" class="tab" hidden></div>
+        <div id="tab-text" class="tab" hidden></div>
+        <div id="tab-elements" class="tab" hidden></div>
+        <div id="tab-review" class="tab" hidden></div>
+        <div id="tab-downloads" class="tab" hidden></div>
+      </section>
+    </section>
+  </main>
+  <!-- ?v= forces browsers holding an old cached copy to fetch the current file -->
+  <script src="/static/app.js?v=20261209g"></script>
+  <script src="/static/dashboard.js?v=20261209g"></script>
+  <script src="/static/privacy.js?v=20261209g"></script>
+  <script src="/static/evaluation.js?v=20261209g"></script>
+  <script src="/static/review.js?v=20261209g"></script>
+</body>
+</html>

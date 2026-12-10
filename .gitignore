@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+logs/
+
+# Keep folder structure, ignore document data
+data/input/**
+!data/input/**/
+!data/input/**/.gitkeep
+data/output/**
+!data/output/**/
+!data/output/**/.gitkeep
+data/uploads/**
+
+# Benchmark references describe your own documents; editor-specific config
+data/ground_truth/
+.amazonq/

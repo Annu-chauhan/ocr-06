@@ -1,0 +1,19 @@
+[project]
+name = "pdf-document-intelligence"
+version = "0.1.0"
+description = "Hybrid PDF Document Intelligence Pipeline (local)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    "ignore:builtin type Swig:DeprecationWarning",
+    "ignore:builtin type swigvarlink:DeprecationWarning",
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+markers = [
+    "ocr: requires the Tesseract binary",
+    "redis: requires a running Redis server",
+    "ollama: requires a running Ollama server with the configured model",
+]
