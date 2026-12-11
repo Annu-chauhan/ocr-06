@@ -18,7 +18,7 @@ services:
       # Loopback only. To serve other machines, put a reverse proxy / tunnel (HTTPS) in front instead.
       - "127.0.0.1:${PDFI_DOCKER_PORT:-8020}:8010"
     environment:
-      PDFI_API_AUTH_TOKEN: ${PDFI_API_AUTH_TOKEN}
+      PDFI_API_AUTH_TOKEN: ${PDFI_API_AUTH_TOKEN:?Set PDFI_API_AUTH_TOKEN before running Docker Compose}
       # Host names the browser / proxy uses to reach the API (port ignored). Add your domain when deployed,
       # e.g. "127.0.0.1,localhost,api.example.com,your-app.vercel.app".
       PDFI_API_ALLOWED_HOSTS: ${PDFI_DOCKER_ALLOWED_HOSTS:-127.0.0.1,localhost}
