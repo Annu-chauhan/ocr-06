@@ -1,0 +1,57 @@
+# PDF Document Intelligence in Docker: API + pipeline, and its own Redis.
+#
+#   $env:PDFI_API_AUTH_TOKEN = "<long random secret>"   # PowerShell; required (set it in the shell, never in this file)
+#   docker compose up -d --build
+#   open http://127.0.0.1:8020 and sign in with the token
+#
+# Separate from the local setup: host port 8020 (local server uses 8010), its own Redis (not published, so no clash
+# with the existing pdf-intel-redis container on 6379), and its own volumes (your local data/ folder is not used).
+# Compose reads values like PDFI_LLM_MODEL from the shell or from .env in this folder for substitution only;
+# .env itself is never copied into the image.
+name: pdf-document-intelligence
+
+services:
+  api:
+    build: .
+    image: pdf-document-intelligence:local
+    ports:
+      # Loopback only. To serve other machines, put a reverse proxy / tunnel (HTTPS) in front instead.
+      - "127.0.0.1:${PDFI_DOCKER_PORT:-8020}:8010"
+    environment:
+      PDFI_API_AUTH_TOKEN: ${PDFI_API_AUTH_TOKEN:?Set PDFI_API_AUTH_TOKEN before running Docker Compose}
+      # Host names the browser / proxy uses to reach the API (port ignored). Add your domain when deployed,
+      # e.g. "127.0.0.1,localhost,api.example.com,your-app.vercel.app".
+      PDFI_API_ALLOWED_HOSTS: ${PDFI_DOCKER_ALLOWED_HOSTS:-127.0.0.1,localhost}
+      PDFI_CACHE_ENABLED: "true"
+      PDFI_REDIS_URL: redis://redis:6379/0
+      # Ollama on the host machine by default. On Windows/macOS Docker Desktop, Ollama must accept connections
+      # from Docker (check with: docker compose exec api python -c "import urllib.request;print(urllib.request.urlopen('http://host.docker.internal:11434/api/tags').status)").
+      # The privacy page reports this as "external" inference, because the host is not a loopback address.
+      PDFI_OLLAMA_BASE_URL: ${PDFI_DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
+      PDFI_LLM_MODEL: ${PDFI_LLM_MODEL:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # makes host.docker.internal work on Linux hosts too
+    volumes:
+      - pdfi-data:/app/data
+      - pdfi-logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pdfi-data:
+  pdfi-logs:
+  redis-data:

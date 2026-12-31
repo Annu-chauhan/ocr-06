@@ -205,7 +205,7 @@ def test_page_and_static_assets_always_revalidate(client):
     assert index.headers["cache-control"] == "no-cache"
     scripts = re.findall(r'src="(/static/[^"]+)"', index.text)
     assert {s.split("?")[0] for s in scripts} == {"/static/app.js", "/static/dashboard.js", "/static/privacy.js", "/static/evaluation.js",
-                                                  "/static/review.js"}
+                                                  "/static/realworld.js", "/static/quality.js", "/static/review.js"}
     assert all("?v=" in s for s in scripts) and 'href="/static/styles.css?v=' in index.text
     for s in scripts:
         r = client.get(s)

@@ -65,3 +65,62 @@ def test_small_benchmark_run_writes_a_new_directory(settings, monkeypatch):
     assert set(payload["summary"]) == {"baseline", "psm6"} and "ALL" in payload["summary"]["baseline"]
     _, root2 = ob.run_ocr_benchmark(settings, {"baseline": {}}, log=lambda _m: None)
     assert root2 != root and (root / "results.json").exists()  # earlier run untouched
+
+
+# ---------------- Stage 6/7: accuracy, selection rule, rotated scans ----------------
+
+def test_cer_wer_formulas_and_accuracy():
+    ref = "The total is 120 EUR"
+    # CER = (S + D + I) / reference characters: 1 substitution in 20 characters
+    assert ob.cer("The total is 12O EUR", ref) == pytest.approx(1 / 20)
+    assert ob.character_accuracy("The total is 12O EUR", ref) == pytest.approx(95.0)
+    # WER = (S + D + I) / reference words: 1 substitution + 1 deletion in 5 words
+    assert ob.wer("The total 12O EUR", ref) == pytest.approx(2 / 5)
+    assert ob.word_accuracy("The total 12O EUR", ref) == pytest.approx(60.0)
+    # insertions can push the error above 1: accuracy is floored at 0
+    assert ob.wer("a b c d e f", "x") == 6.0 and ob.word_accuracy("a b c d e f", "x") == 0.0
+    # normalization policy: NFKC, '|' removed, whitespace collapsed, case and punctuation kept
+    assert ob.cer("ﬁle  |  name\n", "file name") == 0.0
+    assert ob.cer("File", "file") == pytest.approx(0.25) and ob.cer("file.", "file") == pytest.approx(0.25)
+
+
+def _summary(cers: dict[str, dict[str, float]]) -> dict:
+    out = {}
+    for name, by_variant in cers.items():
+        rows = {v: {"cer": c, "wer": c * 1.5} for v, c in by_variant.items()}
+        scans = [c for v, c in by_variant.items() if v.startswith("scan_")]
+        rows["SCANS"] = {"cer": sum(scans) / len(scans), "wer": 1.5 * sum(scans) / len(scans),
+                         "ocr_mean_word_confidence": 99.0 if name == "confident_but_wrong" else 50.0}
+        out[name] = rows
+    return out
+
+
+def test_recommend_uses_cer_only_and_rejects_regressions():
+    summary = _summary({
+        "baseline": {"scan_clean": 0.10, "scan_degraded": 0.30},
+        "better": {"scan_clean": 0.08, "scan_degraded": 0.20},
+        "best_mean_but_regresses": {"scan_clean": 0.15, "scan_degraded": 0.01},  # clean +0.05 -> rejected
+        "confident_but_wrong": {"scan_clean": 0.12, "scan_degraded": 0.31},  # highest confidence, worse CER
+    })
+    rec = ob.recommend(summary)
+    assert rec["recommended"] == "better"
+    assert "best_mean_but_regresses" in rec["rejected_for_regression"]
+    assert rec["ranking"].index("baseline") < rec["ranking"].index("confident_but_wrong")
+    assert "confidence not used" in rec["rule"]
+
+
+def test_rotated_scan_variants_keep_page_shape(tmp_path):
+    import pymupdf
+    src = tmp_path / "src.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=595, height=842).insert_text((50, 60), "Upright text line", fontsize=12)
+    doc.save(src)
+    rng = __import__("numpy").random.default_rng(0)
+    shapes = {}
+    for variant in ("scan_rot90", "scan_rot180", "scan_rot270", "scan_clean"):
+        out = pymupdf.open()
+        with pymupdf.open(src) as d:
+            ob._degrade(d[0], out, ob.SCAN_VARIANTS[variant], rng)
+        shapes[variant] = (round(out[0].rect.width), round(out[0].rect.height))
+    assert shapes["scan_rot90"] == shapes["scan_rot270"] == (842, 595)  # sideways: landscape page
+    assert shapes["scan_rot180"] == shapes["scan_clean"] == (595, 842)

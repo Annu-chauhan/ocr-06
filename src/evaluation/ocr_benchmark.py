@@ -4,9 +4,14 @@ Every configuration runs page detection -> parsing -> layout on the SAME pages w
 truth. No LLM, no Redis, no network. Results go to a new timestamped directory:
     <evaluation_dir>/ocr_run_<ts>/{corpus/, results.json, summary.json, summary.md}
 
-Metrics per page: CER, WER, mean OCR word confidence, parse latency, layout fragmentation and
-reading-order accuracy. Configurations are Settings overrides (defaults below; replace them with
-`--configs file.json`, a {"name": {"setting": value}} object).
+Metrics per page: CER, WER, character/word accuracy, mean OCR word confidence (Tesseract's own estimate, reported
+only, never used to choose), parse/OCR/preprocessing time, layout fragmentation and reading-order accuracy; per
+configuration also the peak Python/numpy memory (tracemalloc; the Tesseract subprocess is not included).
+Configurations are Settings overrides (defaults below; replace them with `--configs file.json`, a
+{"name": {"setting": value}} object). `recommend()` picks a configuration by CER/WER only.
+
+Text normalization for CER/WER (same for hypothesis and reference): Unicode NFKC, table separators "|" removed,
+all whitespace collapsed to single spaces; case and punctuation are kept.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import io
 import json
 import statistics
 import time
+import tracemalloc
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
@@ -48,6 +54,20 @@ DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
     "deskew": {"ocr_deskew": True},
     "adaptive_threshold": {"ocr_adaptive_threshold": True},
     "deskew+denoise+adaptive_dpi": {"ocr_deskew": True, "ocr_denoise": True, "ocr_adaptive_dpi": True},
+    # Stage 3 additions (OpenCV methods, orientation, PSM 11)
+    "psm11": {"ocr_psm": 11},
+    "orientation": {"ocr_orientation": True},
+    "nlm_h10": {"ocr_denoise": True, "ocr_denoise_method": "nlm"},
+    "nlm_h15": {"ocr_denoise": True, "ocr_denoise_method": "nlm", "ocr_nlm_h": 15},
+    "adaptive_gaussian": {"ocr_adaptive_threshold": True, "ocr_threshold_method": "adaptive_gaussian"},
+    "adaptive_mean": {"ocr_adaptive_threshold": True, "ocr_threshold_method": "adaptive_mean"},
+    "otsu": {"ocr_adaptive_threshold": True, "ocr_threshold_method": "otsu"},
+    "adaptive_gaussian+fallback": {"ocr_adaptive_threshold": True, "ocr_threshold_method": "adaptive_gaussian",
+                                   "ocr_threshold_fallback": True},
+    "improved": {"ocr_orientation": True, "ocr_denoise": True, "ocr_denoise_method": "nlm", "ocr_deskew": True},
+    "improved+otsu+fallback": {"ocr_orientation": True, "ocr_denoise": True, "ocr_denoise_method": "nlm",
+                               "ocr_deskew": True, "ocr_adaptive_threshold": True, "ocr_threshold_method": "otsu",
+                               "ocr_threshold_fallback": True},
 }
 # Degradations applied when rasterising digital pages into "scans": (dpi, blur radius, noise sigma,
 # JPEG quality, rotation degrees). Seeded => reproducible.
@@ -55,6 +75,13 @@ SCAN_VARIANTS: dict[str, tuple[int, float, float, int, float]] = {
     "scan_clean": (200, 0.0, 0.0, 95, 0.0),
     "scan_degraded": (150, 1.0, 18.0, 35, 0.0),
     "scan_skewed": (200, 0.4, 8.0, 70, 2.5),
+    "scan_skewed_5deg": (200, 0.4, 8.0, 70, 5.0),
+    "scan_heavy_noise": (200, 0.6, 30.0, 50, 0.0),
+    # Page scanned sideways/upside down: the image is turned by this many degrees CLOCKWISE (lossless) and the
+    # page takes the turned image's shape. Ground truth is unchanged.
+    "scan_rot90": (200, 0.3, 6.0, 80, -90.0),
+    "scan_rot180": (200, 0.3, 6.0, 80, -180.0),
+    "scan_rot270": (200, 0.3, 6.0, 80, -270.0),
 }
 SOURCES: dict[str, Callable[[Path], synthetic.GroundTruth]] = {
     "report": synthetic.make_digital_report,
@@ -97,6 +124,16 @@ def wer(hyp: str, ref: str) -> float:
     return edit_distance(h, r) / max(1, len(r))
 
 
+def character_accuracy(hyp: str, ref: str) -> float:
+    """max(0, 1 - CER) x 100 (percent)."""
+    return round(max(0.0, 1.0 - cer(hyp, ref)) * 100, 2)
+
+
+def word_accuracy(hyp: str, ref: str) -> float:
+    """max(0, 1 - WER) x 100 (percent)."""
+    return round(max(0.0, 1.0 - wer(hyp, ref)) * 100, 2)
+
+
 def reading_order_accuracy(hyp_lines: list[str], ref_lines: list[str]) -> float | None:
     """Share of consecutive ground-truth lines whose best-matching hypothesis lines keep their order."""
     hyp = [normalize(h).lower() for h in hyp_lines if normalize(h)]
@@ -121,7 +158,10 @@ def _degrade(src_page: pymupdf.Page, dst: pymupdf.Document, variant: tuple, rng:
     dpi, blur, noise, quality, angle = variant
     pix = src_page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
     img = Image.frombytes("L", (pix.width, pix.height), pix.samples)
-    if angle:
+    quarter_turn = bool(angle) and float(angle) % 90 == 0
+    if quarter_turn:  # lossless 90/180/270 (PIL rotates counter-clockwise; negative = clockwise)
+        img = img.rotate(angle, expand=True)
+    elif angle:
         img = img.rotate(angle, resample=Image.BICUBIC, fillcolor=255)
     if blur:
         img = img.filter(ImageFilter.GaussianBlur(blur))
@@ -130,21 +170,24 @@ def _degrade(src_page: pymupdf.Page, dst: pymupdf.Document, variant: tuple, rng:
         img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
-    page = dst.new_page(width=src_page.rect.width, height=src_page.rect.height)
+    w, h = src_page.rect.width, src_page.rect.height
+    if quarter_turn and round(abs(angle)) % 180 == 90:
+        w, h = h, w  # sideways scan: the page takes the turned image's shape
+    page = dst.new_page(width=w, height=h)
     page.insert_image(page.rect, stream=buf.getvalue())
 
 
 def build_corpus(corpus_dir: Path) -> list[dict[str, Any]]:
     """Synthetic PDFs + ground truth: digital originals, degraded scans of them, and a mixed PDF."""
     corpus_dir.mkdir(parents=True, exist_ok=False)
-    rng = np.random.default_rng(SEED)
     items: list[dict[str, Any]] = []
-    for name, make in SOURCES.items():
+    for s_idx, (name, make) in enumerate(SOURCES.items()):
         digital = corpus_dir / f"{name}__digital.pdf"
         gt = make(digital)
         items.append({"file": digital, "source": name, "variant": "digital", "page_texts": gt.page_texts})
         with pymupdf.open(digital) as src:
-            for variant, params in SCAN_VARIANTS.items():
+            for v_idx, (variant, params) in enumerate(SCAN_VARIANTS.items()):
+                rng = np.random.default_rng([SEED, s_idx, v_idx])  # own seed per scan: adding variants changes nothing else
                 out = pymupdf.open()
                 for page in src:
                     _degrade(page, out, params, rng)
@@ -189,8 +232,12 @@ def run_document(s: Settings, item: dict[str, Any]) -> list[dict[str, Any]]:
             "file": path.name, "source": item["source"], "variant": item["variant"], "page": page.page_number,
             "page_type": det.page_type.value,
             "cer": round(cer(hyp, ref), 4), "wer": round(wer(hyp, ref), 4),
+            "char_accuracy": character_accuracy(hyp, ref), "word_accuracy": word_accuracy(hyp, ref),
             "ocr_mean_word_confidence": (page.ocr_quality or {}).get("mean_word_confidence"),
             "parse_seconds": round(seconds[page.page_number], 3),
+            "ocr_seconds": (page.ocr_quality or {}).get("ocr_seconds"),
+            "preprocess_seconds": (page.ocr_quality or {}).get("preprocess_seconds"),
+            "preprocessing": (page.ocr_quality or {}).get("preprocessing"),
             "body_elements": len(body),
             "short_element_share": round(sum(len(e.content.split()) <= 2 for e in body) / len(body), 3) if body else None,
             "headings": sum(e.element_type == ElementType.HEADING for e in body),
@@ -216,12 +263,18 @@ def summarize(results: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, d
         for r in rows:
             groups[r["variant"]].append(r)
             groups["ALL"].append(r)
+            if r["variant"].startswith("scan_"):
+                groups["SCANS"].append(r)  # only pages that go through OCR in every configuration
         summary[config] = {
             variant: {
                 "pages": len(rs),
                 "cer": _mean([r["cer"] for r in rs]), "wer": _mean([r["wer"] for r in rs]),
+                "char_accuracy": _mean([r.get("char_accuracy") for r in rs]),
+                "word_accuracy": _mean([r.get("word_accuracy") for r in rs]),
                 "ocr_mean_word_confidence": _mean([r["ocr_mean_word_confidence"] for r in rs]),
                 "parse_seconds": _mean([r["parse_seconds"] for r in rs]),
+                "ocr_seconds": _mean([r.get("ocr_seconds") for r in rs]),
+                "preprocess_seconds": _mean([r.get("preprocess_seconds") for r in rs]),
                 "body_elements": _mean([r["body_elements"] for r in rs]),
                 "short_element_share": _mean([r["short_element_share"] for r in rs]),
                 "reading_order_accuracy": _mean([r["reading_order_accuracy"] for r in rs]),
@@ -232,21 +285,63 @@ def summarize(results: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, d
     return summary
 
 
-def summary_markdown(summary: dict[str, dict[str, dict[str, Any]]], configs: dict[str, dict[str, Any]]) -> str:
-    variants = sorted({v for cfg in summary.values() for v in cfg}, key=lambda v: (v == "ALL", v))
+MAX_VARIANT_REGRESSION = 0.02  # a configuration may not raise any scan variant's mean CER by more than this
+
+
+def recommend(summary: dict[str, dict[str, dict[str, Any]]], baseline: str = "baseline",
+              max_regression: float = MAX_VARIANT_REGRESSION) -> dict[str, Any]:
+    """Choose by ground truth only: lowest mean CER over the scanned pages (SCANS), WER as tie-break, and no scan
+    variant more than `max_regression` CER worse than the baseline. OCR confidence is never used."""
+    base = summary.get(baseline, {})
+    variants = [v for v in base if v.startswith("scan_")]
+    eligible, rejected = [], {}
+    for name, by_variant in summary.items():
+        worse = {v: round(by_variant[v]["cer"] - base[v]["cer"], 4) for v in variants
+                 if v in by_variant and by_variant[v]["cer"] is not None and base[v]["cer"] is not None
+                 and by_variant[v]["cer"] - base[v]["cer"] > max_regression}
+        if worse:
+            rejected[name] = worse
+        elif by_variant.get("SCANS", {}).get("cer") is not None:
+            eligible.append(name)
+    eligible.sort(key=lambda n: (summary[n]["SCANS"]["cer"], summary[n]["SCANS"]["wer"] or 0.0))
+    best = eligible[0] if eligible else None
+    return {
+        "rule": (f"lowest mean CER on scanned pages (WER tie-break); no scan variant more than {max_regression} "
+                 f"CER worse than '{baseline}'; OCR confidence not used"),
+        "recommended": best, "ranking": eligible, "rejected_for_regression": rejected,
+        "baseline_scans": base.get("SCANS"), "recommended_scans": summary[best]["SCANS"] if best else None,
+    }
+
+
+def summary_markdown(summary: dict[str, dict[str, dict[str, Any]]], configs: dict[str, dict[str, Any]],
+                     recommendation: dict[str, Any] | None = None,
+                     peak_memory_mb: dict[str, float] | None = None) -> str:
+    variants = sorted({v for cfg in summary.values() for v in cfg}, key=lambda v: (v in ("ALL", "SCANS"), v))
     fmt = lambda v: "" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))  # noqa: E731
     lines = ["# OCR configuration benchmark", "",
              "Synthetic and degraded pages; identical ground truth for every configuration. Lower CER/WER is "
-             "better; reading order and confidence: higher is better.", "", "## Configurations", ""]
+             "better; accuracy = max(0, 1 - error) x 100. OCR confidence is Tesseract's own estimate: reported, "
+             "never used to choose.", "", "## Configurations", ""]
     lines += [f"- `{name}`: {json.dumps(cfg) if cfg else 'current defaults'}" for name, cfg in configs.items()]
-    keys = ["cer", "wer", "ocr_mean_word_confidence", "reading_order_accuracy", "body_elements",
-            "short_element_share", "parse_seconds", "unreliable_pages"]
+    if recommendation:
+        lines += ["", "## Recommendation", "", f"Rule: {recommendation['rule']}.", "",
+                  f"Recommended: **{recommendation['recommended']}**", "",
+                  "Ranking: " + ", ".join(f"`{n}`" for n in recommendation["ranking"])]
+        if recommendation["rejected_for_regression"]:
+            lines += ["", "Rejected (CER regression on a scan variant vs baseline): " + "; ".join(
+                f"`{n}` ({', '.join(f'{v} +{d}' for v, d in w.items())})"
+                for n, w in recommendation["rejected_for_regression"].items())]
+    if peak_memory_mb:
+        lines += ["", "## Peak Python/numpy memory per configuration (tracemalloc; excludes Tesseract)", "",
+                  "| config | peak MB |", "|---|---|"] + [f"| {n} | {v:.0f} |" for n, v in peak_memory_mb.items()]
+    keys = ["cer", "wer", "char_accuracy", "word_accuracy", "ocr_mean_word_confidence", "reading_order_accuracy",
+            "parse_seconds", "ocr_seconds", "preprocess_seconds", "unreliable_pages"]
     for variant in variants:
         lines += ["", f"## {variant}", "", "| config | " + " | ".join(keys) + " |", "|" + "---|" * (len(keys) + 1)]
         for config, by_variant in summary.items():
             row = by_variant.get(variant)
             if row:
-                lines.append(f"| {config} | " + " | ".join(fmt(row[k]) for k in keys) + " |")
+                lines.append(f"| {config} | " + " | ".join(fmt(row.get(k)) for k in keys) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -259,17 +354,26 @@ def run_ocr_benchmark(settings: Settings, configs: dict[str, dict[str, Any]] | N
     corpus = build_corpus(root / "corpus")
     log(f"corpus: {len(corpus)} PDFs, {sum(len(c['page_texts']) for c in corpus)} pages -> {root}")
     results: dict[str, list[dict[str, Any]]] = {}
+    peak_mb: dict[str, float] = {}
     for name, overrides in configs.items():
         s = _config_settings(settings, overrides)
         started = time.perf_counter()
-        results[name] = [row for item in corpus for row in run_document(s, item)]
-        log(f"  {name}: {len(results[name])} pages in {time.perf_counter() - started:.1f}s")
+        tracemalloc.start()
+        try:
+            results[name] = [row for item in corpus for row in run_document(s, item)]
+            peak_mb[name] = round(tracemalloc.get_traced_memory()[1] / 1e6, 1)
+        finally:
+            tracemalloc.stop()
+        log(f"  {name}: {len(results[name])} pages in {time.perf_counter() - started:.1f}s, peak {peak_mb[name]:.0f} MB")
     summary = summarize(results)
+    rec = recommend(summary) if "baseline" in summary else None
     payload = {"generated_at": utc_now().isoformat(), "configs": configs,
-               "corpus": [{**c, "file": c["file"].name} for c in corpus], "summary": summary, "pages": results}
+               "corpus": [{**c, "file": c["file"].name} for c in corpus], "summary": summary,
+               "recommendation": rec, "peak_python_memory_mb": peak_mb, "pages": results}
     atomic_write_text(root / "results.json", json.dumps(payload, indent=2, ensure_ascii=False), overwrite=False)
-    atomic_write_text(root / "summary.json", json.dumps(summary, indent=2), overwrite=False)
-    atomic_write_text(root / "summary.md", summary_markdown(summary, configs), overwrite=False)
+    atomic_write_text(root / "summary.json", json.dumps({"summary": summary, "recommendation": rec,
+                                                         "peak_python_memory_mb": peak_mb}, indent=2), overwrite=False)
+    atomic_write_text(root / "summary.md", summary_markdown(summary, configs, rec, peak_mb), overwrite=False)
     return payload, root
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -55,16 +55,36 @@ class Settings(BaseSettings):
     ocr_min_dpi: int = Field(default=150, ge=72, le=600)
     ocr_max_dpi: int = Field(default=400, ge=72, le=600)
     # Optional preprocessing steps (all off by default; applied in this order after grayscale + autocontrast
-    # and after table-grid detection): ruled-line removal -> median denoise -> deskew -> adaptive threshold.
+    # and after table-grid detection): ruled-line removal -> orientation -> denoise -> deskew -> threshold.
     ocr_remove_rule_lines: bool = False  # whiten ALL thin ruled lines (e.g. notebook paper), not only table grids
     ocr_denoise: bool = False
     ocr_denoise_kernel: int = Field(default=3, ge=3, le=9)  # odd median-filter size (pixels)
+    # "median" = the original Pillow median filter; "nlm" = OpenCV Non-Local Means (needs opencv-python-headless).
+    ocr_denoise_method: Literal["median", "nlm"] = "median"
+    ocr_nlm_h: float = Field(default=10, gt=0, le=50)  # filter strength: higher removes more noise (and detail)
+    ocr_nlm_template_window: int = Field(default=7, ge=3, le=21)  # odd patch size (pixels)
+    ocr_nlm_search_window: int = Field(default=11, ge=3, le=35)  # odd search area; OpenCV's 21 is ~3.5x slower
+    # 90/180/270-degree orientation via Tesseract OSD ('osd' traineddata), on a copy scaled to <= max_side px.
+    # The page is rotated only when OSD's orientation confidence reaches the minimum; otherwise left as is.
+    ocr_orientation: bool = False
+    ocr_orientation_min_confidence: float = Field(default=3.0, ge=0)
+    ocr_orientation_max_side: int = Field(default=2000, ge=500, le=6000)
+    # S6 (opt-in): on a page that orientation correction rotated, use the upright frame for the reading order,
+    # header/footer zones and OCR table cell rows/columns (coordinates stay in page space).
+    ocr_upright_layout: bool = False
     ocr_deskew: bool = False
     ocr_deskew_max_angle: float = Field(default=5.0, gt=0, le=15)  # degrees searched either side of 0
     ocr_deskew_step: float = Field(default=0.25, gt=0, le=2)  # degrees between candidate angles
-    ocr_adaptive_threshold: bool = False  # Sauvola binarisation
-    ocr_threshold_window: int = Field(default=41, ge=3, le=255)  # odd window size (pixels)
-    ocr_threshold_k: float = Field(default=0.2, gt=0, le=1)
+    ocr_adaptive_threshold: bool = False  # binarisation on/off (method below; "sauvola" = the original behaviour)
+    # sauvola (numpy, original) | adaptive_gaussian | adaptive_mean | otsu (OpenCV)
+    ocr_threshold_method: Literal["sauvola", "adaptive_gaussian", "adaptive_mean", "otsu"] = "sauvola"
+    ocr_threshold_window: int = Field(default=41, ge=3, le=255)  # odd window size (pixels): sauvola + adaptive_*
+    ocr_threshold_k: float = Field(default=0.2, gt=0, le=1)  # sauvola only
+    ocr_threshold_c: float = Field(default=10, ge=-50, le=50)  # adaptive_* only: subtracted from the local mean
+    # Keep the grayscale image when the binarised one looks damaged (flooded background, erased or fragmented
+    # characters, speckle explosion), judged from the images only, never from OCR confidence. Off by default so
+    # enabling the threshold keeps the original Sauvola behaviour.
+    ocr_threshold_fallback: bool = False
     # Unreliable OCR (e.g. handwriting, illegible scans). Unreliable elements are never dropped: they are
     # kept with their IDs/coordinates, never promoted to headings, marked needs_review, listed separately
     # in the Markdown/TXT/report outputs and (by default) not sent to the LLM.
@@ -167,7 +187,7 @@ class Settings(BaseSettings):
     def _empty_to_none(cls, v: Any) -> Any:
         return v.strip() or None if isinstance(v, str) else v
 
-    @field_validator("ocr_denoise_kernel", "ocr_threshold_window")
+    @field_validator("ocr_denoise_kernel", "ocr_threshold_window", "ocr_nlm_template_window", "ocr_nlm_search_window")
     @classmethod
     def _odd(cls, v: int) -> int:
         if v % 2 == 0:
@@ -212,6 +232,12 @@ class Settings(BaseSettings):
     @property
     def evaluation_dir(self) -> Path:
         return self.output_dir / "evaluation"
+
+    @property
+    def realworld_annotations_dir(self) -> Path:
+        """Real-world evaluation (Phase A): append-only human verification records, one JSONL file per document.
+        Separate from the reference files <ground_truth_dir>/<document_id>.json, which are never read from here."""
+        return self.ground_truth_dir / "realworld"
 
     @property
     def allowed_hosts(self) -> set[str]:

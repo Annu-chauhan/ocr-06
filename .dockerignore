@@ -1,0 +1,20 @@
+# Keep secrets, documents, outputs and local tooling out of the image (only requirements.txt and src/ are copied).
+.git
+.venv
+.env
+.env.*
+.amazonq
+.vercel
+.pytest_cache
+**/__pycache__
+**/*.pyc
+data
+logs
+tests
+*.pdf
+*.log
+*.rdb
+*.db
+*.sqlite
+*.csv
+*.xlsx

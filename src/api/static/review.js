@@ -6,7 +6,7 @@
 const Review = (() => {
   const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
   const MIN_ZOOM = 0.25, MAX_ZOOM = 4;  // same limits as the page-image API
-  let st = null;  // { id, info, elements, page, zoom, fit, pageMode, filterPage, selected, hits, byId }
+  let st = null;  // { id, info, elements, page, zoom, fit, pageMode, filterPage, selected, hits, byId, expanded }
 
   const el = (sel) => document.querySelector(sel);
 
@@ -31,11 +31,15 @@ const Review = (() => {
         h("a", { href: "#/", class: "btn small" }, "Back")));
       return;
     }
+    // Human verification for real-world evaluation (realworld.js). Optional: the review works without it.
+    const rw = typeof RealWorld !== "undefined" ? await RealWorld.load(id) : null;
     const byId = new Map(data.elements.map((e) => [e.element_id, e]));
     st = { id, info, elements: data.elements, page: clampPage(page || byId.get(elementId)?.page_number || 1, info),
-           zoom: 1, fit: null, pageMode: false, filterPage: null, selected: null, hits: [], byId,
+           zoom: 1, fit: null, pageMode: false, filterPage: null, selected: null, hits: [], byId, expanded: new Set(),
            elementsUnavailable: data.unavailable || null };
+    st.rw = rw;
     root.replaceChildren(layout());
+    if (st.rw) RealWorld.mountToolbar(el("#rv-verify"), st.rw, renderElements);
     window.scrollTo(0, 0);
     renderThumbs();
     if (mode === "page") setPageMode(true); else renderElements();
@@ -91,6 +95,7 @@ const Review = (() => {
                 h("div", { id: "rv-overlay", class: "overlay" }))))),
         h("section", { class: "card el-panel", "aria-label": "Extracted results" },
           h("section", { id: "rv-pagedetails", class: "page-details", "aria-label": "Page classification details" }),
+          h("section", { id: "rv-verify", class: "rv-verify", "aria-label": "Human verification" }),
           h("div", { class: "toolbar" },
             h("label", {}, h("input", { type: "checkbox", id: "rv-only-page", onchange: (e) => {
               st.pageMode = e.target.checked; st.filterPage = e.target.checked ? st.page : null; renderElements(); } }),
@@ -184,6 +189,28 @@ const Review = (() => {
     const full = !!document.fullscreenElement || el(".pdf-panel").classList.contains("maximized");
     el("#rv-fullscreen").textContent = full ? "Exit full screen" : "⛶ Full screen";
     if (st.fit) gotoPage(st.page);
+    fitToggles();
+  }
+
+  // Text of the "OCR confidence" row. Presentation only: DIGITAL pages are read from the PDF text layer and
+  // are never OCR'd; MIXED pages OCR their image regions only; SCANNED pages are OCR'd in full.
+  // The number is Tesseract's own per-word estimate, not measured accuracy.
+  function ocrConfidenceText(pageType, q) {
+    const words = (n) => `${n} word${n === 1 ? "" : "s"}`;
+    const mean = (q && typeof q.mean_word_confidence === "number") ? `${q.mean_word_confidence.toFixed(1)} / 100` : null;
+    const unreliable = q?.unreliable_page ? " · unreliable page" : "";
+    if (pageType === "DIGITAL") return "Not applicable (text read from PDF text layer)";
+    if (pageType === "MIXED") {
+      if (!q) return "Image regions only (no OCR words recorded)";
+      return `Image regions only (${words(q.words)})` +
+        (mean ? ` · mean ${mean} (Tesseract estimate, not accuracy)` : "") + unreliable;
+    }
+    if (pageType === "SCANNED") {
+      if (!q || !mean) return "not available (no OCR result recorded for this page)";
+      return `${mean} over ${words(q.words)} (Tesseract estimate, not accuracy)` + unreliable;
+    }
+    return q && mean ? `${mean} over ${words(q.words)} (Tesseract estimate, not accuracy)` + unreliable
+      : "not available (no OCR on this page)";
   }
 
   function renderPageDetails() {
@@ -198,11 +225,10 @@ const Review = (() => {
           d ? pill(d.page_type, TYPE_CLASS[d.page_type]) : pill("not classified", "muted")),
         d ? h("dl", { class: "kv" },
           ...row("Page type", d.page_type),
-          ...row("Confidence", typeof d.confidence === "number" ? d.confidence.toFixed(2) : null),
+          ...row("Page-type confidence", typeof d.confidence === "number" ? d.confidence.toFixed(2) : null),
           ...row("Visible characters", d.visible_text_chars != null ? String(d.visible_text_chars) : null),
           ...row("Image coverage", pct1(d.image_area_ratio)),
-          ...row("OCR confidence", q ? `${q.mean_word_confidence.toFixed(1)} / 100 over ${q.words} words` +
-            (q.unreliable_page ? " · unreliable page" : "") : "not available (no OCR on this page)"),
+          ...row("OCR confidence", ocrConfidenceText(d.page_type, q)),
           ...row("Extracted elements", pi.element_count != null ? String(pi.element_count) : "extraction output not available"),
           ...(geometry ? row("Page geometry", geometry) : []),
           ...row("Reasons", d.reasons.length ? h("ul", { class: "plain" }, ...d.reasons.map((r) => h("li", {}, r))) : "—"))
@@ -233,7 +259,7 @@ const Review = (() => {
     const items = [];
     for (const e of st.elements) {
       if (e.page_number !== st.page || !e.box) continue;
-      const b = boxDiv(e.box, `el ${e.element_id === st.selected ? "selected" : ""} ${e.review_status}`, e.element_id);
+      const b = boxDiv(e.box, `el ${e.element_id === st.selected ? "selected" : ""} ${st.rw?.blind ? "" : e.review_status}`, e.element_id);
       b.dataset.id = e.element_id;
       items.push(b);
     }
@@ -276,8 +302,33 @@ const Review = (() => {
     return e.element_type === f;
   }
 
+  // Long element text: the card shows about 8 lines (styles.css .el-text max-height 12em) until expanded.
+  // needsToggle is a cheap first pass; fitToggles() then hides the control where the text fits anyway.
+  const TOGGLE_MIN_CHARS = 120, TOGGLE_MIN_LINES = 7;
+  function needsToggle(text) {
+    if (typeof text !== "string") return false;
+    return text.length > TOGGLE_MIN_CHARS || text.split("\n").length >= TOGGLE_MIN_LINES;
+  }
+
+  function setExpanded(id, text, more, on) {
+    text.classList.toggle("expanded", on);
+    if (more) { more.textContent = on ? "Show less" : "Show more"; more.setAttribute("aria-expanded", String(on)); }
+    if (st?.expanded) { if (on) st.expanded.add(id); else st.expanded.delete(id); }
+  }
+
+  // Hide the toggle where the whole text already fits in the clamp (depends on the panel width).
+  function fitToggles() {
+    const items = [...document.querySelectorAll("#rv-elements .el-more")].map((b) => {
+      const t = document.getElementById(b.getAttribute("aria-controls"));
+      const clampPx = t ? parseFloat(getComputedStyle(t).fontSize) * 12 : 0;
+      return [b, !t || t.scrollHeight > clampPx + 1];  // read every size first, then write
+    });
+    for (const [b, needed] of items) b.hidden = !needed;
+  }
+
   function elementCard(e) {
     const conf = (v) => (typeof v === "number" ? v.toFixed(2) : "—");
+    const blind = !!st?.rw?.blind;  // screen-level blind review: the prediction is not shown on this screen
     const body = [];
     if (e.table_rows?.length) {
       body.push(h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {},
@@ -285,32 +336,51 @@ const Review = (() => {
         e.table_rows.length > 50 ? h("p", { class: "note" }, `${e.table_rows.length - 50} more rows in the downloads`) : null));
     } else if (e.key_values?.length) {
       body.push(h("dl", { class: "kv" }, ...e.key_values.flatMap((kv) => [h("dt", {}, kv.key ?? ""), h("dd", {}, kv.value ?? "")])));
+    } else if (e.element_type === "HEADING") {
+      body.push(h("strong", { class: "el-text" }, e.text));
     } else {
-      body.push(h(e.element_type === "HEADING" ? "strong" : "p", { class: "el-text" }, e.text));
+      // The full text is always in the card; long text is clamped until expanded (Show more, or selecting it).
+      const expanded = !!st?.expanded?.has(e.element_id);
+      const text = h("p", { class: `el-text${expanded ? " expanded" : ""}`, id: `rv-text-${e.element_id}` }, e.text);
+      body.push(text);
+      if (needsToggle(e.text)) {
+        const more = h("button", { type: "button", class: "linkish el-more", "aria-controls": text.id,
+          "aria-expanded": String(expanded),
+          onclick: () => setExpanded(e.element_id, text, more, !text.classList.contains("expanded")) },
+        expanded ? "Show less" : "Show more");
+        body.push(more);
+      }
     }
     return h("article", {
-      class: `el-card ${e.review_status} ${e.element_id === st.selected ? "selected" : ""}`,
+      class: `el-card ${e.review_status} ${e.element_id === st?.selected ? "selected" : ""}`,
       "data-id": e.element_id, tabindex: 0,
       onclick: (ev) => { if (!ev.target.closest("button")) select(e.element_id, true); },
-      onkeydown: (ev) => { if (ev.key === "Enter") select(e.element_id, true); },
+      onkeydown: (ev) => { if (ev.key === "Enter" && !ev.target.closest("button")) select(e.element_id, true); },
     },
       h("header", {},
-        h("span", { class: "tag" }, e.element_type),
-        e.category ? pill(e.category, e.category === "STRUCTURED" ? "" : "muted") : null,
-        pill(e.review_status === "needs_review" ? "needs review" : "ok", e.review_status === "needs_review" ? "warn" : "ok"),
+        ...(blind ? [pill("prediction hidden (screen-level blind review)", "muted")] : [
+          h("span", { class: "tag" }, e.element_type),
+          e.semantic_label
+            ? h("span", { class: "tag", title: `Semantic label: ${e.semantic_reason ?? ""}` }, e.semantic_label)
+            : pill("label not recorded", "muted"),
+          e.category ? pill(e.category, e.category === "STRUCTURED" ? "" : "muted") : null,
+          pill(e.review_status === "needs_review" ? "needs review" : "ok", e.review_status === "needs_review" ? "warn" : "ok")]),
         h("button", { class: "linkish", title: "Open this page in the PDF", onclick: () => gotoPage(e.page_number) },
           `p.${e.page_number}`)),
       ...body,
       h("footer", { class: "mono" },
         `${e.element_id} · ${e.extraction_source}` +
         `${e.extraction_confidence != null ? ` (OCR ${conf(e.extraction_confidence)})` : ""}` +
-        ` · class. ${e.classification_method ?? "—"} ${conf(e.classification_confidence)}` +
-        (e.flags.length ? ` · ${e.flags.join(", ")}` : "") +
+        (blind ? "" : ` · class. ${e.classification_method ?? "—"} ${conf(e.classification_confidence)}` +
+          (e.flags.length ? ` · ${e.flags.join(", ")}` : "")) +
         (e.box ? "" : ` · Location not available (${e.box_reason})`),
-        e.review_reasons.length ? h("div", { class: "warn-text" }, `review: ${e.review_reasons.join(", ")}`) : null));
+        !blind && e.review_reasons.length ? h("div", { class: "warn-text" }, `review: ${e.review_reasons.join(", ")}`) : null),
+      st?.rw ? RealWorld.cardControls(e, st.rw) : null);
   }
 
   function renderElements() {
+    const fsel = el("#rv-filter");  // the filter uses predicted types/categories: disabled in blind review
+    if (fsel) { fsel.disabled = !!st.rw?.blind; if (st.rw?.blind) fsel.value = ""; }
     const f = el("#rv-filter")?.value || "";
     const list = st.elements.filter((e) => (st.filterPage == null || e.page_number === st.filterPage) && matches(e, f));
     const shown = list.slice(0, 1500);
@@ -320,6 +390,7 @@ const Review = (() => {
         : `No extracted elements on page ${st.filterPage}`) +
         (list.length > shown.length ? ` · first ${shown.length} shown, filter by page to see the rest` : "");
     el("#rv-elements").replaceChildren(...shown.map(elementCard));
+    fitToggles();
     markPageElements();
   }
 
@@ -339,7 +410,10 @@ const Review = (() => {
     document.querySelectorAll("#rv-elements .el-card").forEach((c) => c.classList.toggle("selected", c.dataset.id === id));
     const card = el(`#rv-elements .el-card[data-id="${CSS.escape(id)}"]`);
     if (!card && st.filterPage != null && st.filterPage !== e.page_number) { st.filterPage = e.page_number; renderElements(); }
-    (card || el(`#rv-elements .el-card[data-id="${CSS.escape(id)}"]`))?.scrollIntoView({ block: "nearest" });
+    const shownCard = card || el(`#rv-elements .el-card[data-id="${CSS.escape(id)}"]`);
+    const text = shownCard?.querySelector("p.el-text");  // the selected element's full text is shown
+    if (text) setExpanded(id, text, shownCard.querySelector(".el-more"), true);
+    shownCard?.scrollIntoView({ block: "nearest" });
     const sel = el("#rv-overlay .box.selected");
     sel?.scrollIntoView({ block: "center", inline: "nearest" });
     const msg = el("#rv-locmsg");  // never approximate: say so when there is no verified location
@@ -353,5 +427,6 @@ const Review = (() => {
   });
   document.addEventListener("fullscreenchange", refit);
 
-  return { show, reset, _state: () => st };
+  // _ui: pure presentation helpers, exposed for the frontend tests only.
+  return { show, reset, _state: () => st, _ui: { ocrConfidenceText, needsToggle, elementCard } };
 })();

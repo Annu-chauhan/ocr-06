@@ -24,6 +24,9 @@ class TableRecord(BaseModel):
     header: list[str]
     rows: list[list[str | None]]
     header_inferred: bool = True
+    # S3: the table's caption ("Table 2: ..."), when one is directly above or below it. Absent in older outputs.
+    caption: str | None = None
+    caption_element_id: str | None = None
 
     @field_validator("header")
     @classmethod
@@ -55,11 +58,30 @@ class Section(BaseModel):
     paragraphs: list[dict[str, Any]] = Field(default_factory=list)  # {text, page_number, element_id, element_type}
 
 
+class FigureRecord(BaseModel):
+    """A figure region (S3) and its relationships. Its text stays in the referenced elements (labels in the
+    unstructured output's figure text, the caption in the reading flow); `text` repeats it with each element's role."""
+
+    figure_id: str
+    page_number: int = Field(ge=1)
+    kind: str  # chart | diagram | image | figure (type not settled by the evidence)
+    chart_type: str | None = None  # bar | line, only when seen
+    source: str  # vector | raster | vector+raster
+    coordinates: BoundingBox
+    caption: str | None = None
+    caption_element_id: str | None = None
+    caption_position: str | None = None  # above | below
+    image_element_ids: list[str] = Field(default_factory=list)
+    text: list[dict[str, Any]] = Field(default_factory=list)  # {element_id, role, text}
+    reasons: list[str] = Field(default_factory=list)
+
+
 class StructuredOutput(BaseModel):
     document_id: str
     tables: list[TableRecord] = Field(default_factory=list)
     key_values: list[KeyValueRecord] = Field(default_factory=list)
     raw_records: list[RawStructuredRecord] = Field(default_factory=list)
+    figures: list[FigureRecord] = Field(default_factory=list)  # S3; absent in older outputs
 
 
 class UnstructuredOutput(BaseModel):
@@ -69,6 +91,11 @@ class UnstructuredOutput(BaseModel):
     page_furniture: list[dict[str, Any]] = Field(default_factory=list)  # headers/footers/images
     # Unreliable OCR elements (any category): kept verbatim with provenance, shown separately, always reviewed.
     unreliable_ocr: list[dict[str, Any]] = Field(default_factory=list)
+    # S3: figure regions with caption and text references (same content as StructuredOutput.figures, as dicts).
+    figures: list[dict[str, Any]] = Field(default_factory=list)
+    # S4: footnotes, document metadata lines (with the values found), signature blocks and stamps, with their evidence.
+    # The text also stays where it was (reading flow / page furniture / figure text). Absent in older outputs.
+    special_elements: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class Severity(StrEnum):

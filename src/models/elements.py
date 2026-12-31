@@ -70,6 +70,30 @@ class Element(BaseModel):
     attributes: dict[str, Any] = Field(default_factory=dict)
 
 
+class Figure(BaseModel):
+    """A figure region on a page (S3): an additive, page-level entity with its own ID ({document}_P{page}_F{n}).
+    Elements are never renumbered, moved or merged into it; it only references them by element_id.
+
+    kind: "chart" (confidently identified: axes plus tick labels, bars or data lines), "diagram" (boxes joined by
+    connectors), "image" (raster picture without chart evidence) or "figure" (a detected figure whose type the evidence
+    does not settle). chart_type ("bar" / "line") only when that geometry was seen, otherwise None.
+    source: "vector" (drawn paths), "raster" (embedded image) or "vector+raster" (one region, both)."""
+
+    figure_id: str
+    page_number: int = Field(ge=1)
+    bbox: BoundingBox
+    source: str
+    kind: str = "figure"
+    chart_type: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)  # counts / flags the kind was decided from
+    reasons: list[str] = Field(default_factory=list)
+    image_element_ids: list[str] = Field(default_factory=list)  # IMAGE elements that are this figure
+    text_element_ids: list[str] = Field(default_factory=list)  # figure text (labels, ticks, legend) of this figure
+    text_roles: dict[str, str] = Field(default_factory=dict)  # element_id -> tick_label / legend / axis_title / ...
+    caption_element_id: str | None = None
+    caption_position: str | None = None  # "above" | "below"
+
+
 class PageExtraction(BaseModel):
     document_id: str
     page_number: int = Field(ge=1)
@@ -81,6 +105,8 @@ class PageExtraction(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     # OCR pages only: {mean_word_confidence (0-100), words, ocr_elements, unreliable_elements, unreliable_page}
     ocr_quality: dict[str, Any] | None = None
+    # Figure regions (S3). Absent in older outputs: they load with an empty list.
+    figures: list[Figure] = Field(default_factory=list)
 
 
 class DocumentExtraction(BaseModel):
@@ -90,3 +116,7 @@ class DocumentExtraction(BaseModel):
     @property
     def elements(self) -> list[Element]:
         return [e for p in self.pages for e in p.elements]
+
+    @property
+    def figures(self) -> list[Figure]:
+        return [f for p in self.pages for f in p.figures]

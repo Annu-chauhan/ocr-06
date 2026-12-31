@@ -118,6 +118,14 @@ def cmd_ocr_benchmark(args: argparse.Namespace, s: Settings) -> int:
     return 0
 
 
+def cmd_semantic_benchmark(args: argparse.Namespace, s: Settings) -> int:
+    from src.evaluation.semantic_benchmark import run_semantic_benchmark
+
+    _, root = run_semantic_benchmark(s, label=args.label or "")
+    print(f"\nresults: {root / 'summary.md'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m src.main", description="Hybrid PDF Document Intelligence Pipeline")
     sub = p.add_subparsers(dest="command", required=True)
@@ -142,6 +150,10 @@ def build_parser() -> argparse.ArgumentParser:
     ob = sub.add_parser("ocr-benchmark", help="compare OCR configurations on synthetic/degraded PDFs (testing only; "
                                               "no LLM, no Redis; results in a new evaluation/ocr_run_<ts>/ folder)")
     ob.add_argument("--configs", help='JSON file {"name": {"setting": value}} replacing the default configurations')
+    sb = sub.add_parser("semantic-benchmark", help="score element classification against manually labelled synthetic "
+                                                   "ground truth (testing only; no LLM, no Redis; results in a new "
+                                                   "evaluation/semantic_run_<ts>/ folder)")
+    sb.add_argument("--label", help="free-text label stored with the run (e.g. baseline)")
     return p
 
 
@@ -153,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "ingest": cmd_ingest, "detect": cmd_detect, "process": cmd_process,
         "serve": cmd_serve, "evaluate": cmd_evaluate, "ocr-benchmark": cmd_ocr_benchmark,
+        "semantic-benchmark": cmd_semantic_benchmark,
     }
     return handlers[args.command](args, s)
 
