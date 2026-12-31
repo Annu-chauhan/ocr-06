@@ -28,3 +28,6 @@ data/ground_truth/
 *.sqlite
 *.csv
 *.xlsx
+
+# Accidental saved `git diff` output (2026-12-31); keep it out of the repository
+/status
