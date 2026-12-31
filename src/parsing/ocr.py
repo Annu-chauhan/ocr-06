@@ -19,7 +19,8 @@ from PIL import Image, ImageOps
 
 from src.config.settings import Settings
 from src.models.elements import BoundingBox, Element, ElementType, ExtractionSource
-from src.parsing.preprocessing import apply_optional_steps, choose_dpi, tesseract_config, unrotate_box
+from src.parsing.image_ops import check_opencv
+from src.parsing.preprocessing import apply_optional_steps, choose_dpi, map_box_to_original, tesseract_config
 from src.parsing.ruling import detect_grids
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,13 @@ def preprocess(img: Image.Image) -> Image.Image:
     return ImageOps.autocontrast(img.convert("L"), cutoff=1)
 
 
+def orient_cells(rows: list[list[str | None]], rotate: int) -> list[list[str | None]]:
+    """Rotate a table's cell matrix clockwise by `rotate` degrees, as the page image was to become upright."""
+    for _ in range((rotate % 360) // 90):
+        rows = [list(r) for r in zip(*rows[::-1])]
+    return rows
+
+
 class OCRParser:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -51,6 +59,7 @@ class OCRParser:
         self.available = cmd is not None
         if cmd:
             pytesseract.pytesseract.tesseract_cmd = cmd
+        check_opencv(settings)  # enabled OpenCV preprocessing without OpenCV: fail now, not mid-document
 
     def _run_tesseract(self, img: Image.Image) -> dict[str, list[Any]]:
         if not self.available:
@@ -86,26 +95,43 @@ class OCRParser:
 
     def parse_region(
         self, page: pymupdf.Page, document_id: str, clip: pymupdf.Rect | None = None,
-        diagnostics: list[str] | None = None,
+        diagnostics: list[str] | None = None, stats: list[dict[str, Any]] | None = None,
     ) -> list[Element]:
-        """OCR a page or region. `diagnostics` (optional) receives one line per rejected grid."""
+        """OCR a page or region. `diagnostics` (optional) receives one line per rejected grid; `stats`
+        (optional) receives one dict per call: PSM, DPI, preprocessing steps and timings, word count."""
         region = clip or page.rect
         dpi = choose_dpi(self.settings, page, region)
         gray = np.asarray(preprocess(render_page(page, dpi, clip)))
         cleaned, grids = detect_grids(gray, dpi)  # table grids are found before any optional step
         prep = apply_optional_steps(cleaned, self.settings, dpi)
+        t_ocr = time.perf_counter()
         data = self._run_tesseract(Image.fromarray(prep.image))
-        if prep.skew_angle:  # word boxes back to the un-rotated image => unchanged coordinate meaning
-            size = (prep.image.shape[1], prep.image.shape[0])
+        ocr_ms = round((time.perf_counter() - t_ocr) * 1000, 1)
+        # Reading frame = coordinates in the image Tesseract read (upright after orientation/deskew): used to order
+        # words in a line and measure line heights. `data` is then mapped back to the original image for positions.
+        frame = {k: list(data[k]) for k in ("left", "top", "height")}
+        if prep.skew_angle or prep.orientation:  # word boxes back to the original image => same coordinate meaning
             for i in range(len(data["text"])):
-                x, y, w, h = unrotate_box(data["left"][i], data["top"][i], data["width"][i], data["height"][i],
-                                          prep.skew_angle, size)
+                x, y, w, h = map_box_to_original(data["left"][i], data["top"][i], data["width"][i],
+                                                 data["height"][i], prep)
                 data["left"][i], data["top"][i], data["width"][i], data["height"][i] = x, y, w, h
+        if stats is not None:
+            stats.append({
+                "psm": self.settings.ocr_psm, "dpi": dpi, "preprocessing": list(prep.steps),
+                "preprocess_ms": round(sum(prep.timings_ms.values()), 1), "ocr_ms": ocr_ms,
+                "words": sum(1 for i, t in enumerate(data["text"]) if t and t.strip() and float(data["conf"][i]) >= 0),
+                **({"orientation": prep.orientation_info} if prep.orientation_info else {}),
+                **({"threshold_fallback": prep.threshold_fallback} if prep.threshold_fallback else {}),
+            })
         scale = 72.0 / dpi
         unreliable_below = self.settings.ocr_unreliable_element_confidence * 100
         ocr_info: dict[str, Any] = {"ocr_dpi": dpi}
         if prep.steps:
             ocr_info["ocr_preprocessing"] = prep.steps
+        if prep.orientation_info:  # only when orientation detection is enabled
+            ocr_info["ocr_orientation"] = prep.orientation_info
+        if prep.threshold_fallback:  # only when the fallback rejected the threshold
+            ocr_info["ocr_threshold_fallback"] = prep.threshold_fallback
 
         def to_bbox(x0: float, y0: float, x1: float, y1: float) -> BoundingBox:
             return BoundingBox(
@@ -144,9 +170,12 @@ class OCRParser:
             for r in range(n_rows):
                 row: list[str | None] = []
                 for c in range(n_cols):
-                    idx = sorted(grid_cells[g_idx].get((r, c), []), key=lambda j: (data["top"][j] // 10, data["left"][j]))
+                    idx = sorted(grid_cells[g_idx].get((r, c), []), key=lambda j: (frame["top"][j] // 10, frame["left"][j]))
                     row.append(" ".join(data["text"][j].strip() for j in idx) or None)
                 rows.append(row)
+            if prep.orientation and self.settings.ocr_upright_layout:
+                rows = orient_cells(rows, prep.orientation)  # S6: grids are found before orientation correction
+                n_cols = len(rows[0]) if rows else 0
             rejected = self._grid_rejection(rows, grid_confs[g_idx])
             if rejected:  # not a table: its words go through normal text extraction (never dropped)
                 for i in grid_words[g_idx]:
@@ -185,16 +214,15 @@ class OCRParser:
             line_heights: list[float] = []
             xs0, ys0, xs1, ys1 = [], [], [], []
             for ln in sorted(lines_idx):
-                idx = sorted(lines_idx[ln], key=lambda j: data["left"][j])
+                idx = sorted(lines_idx[ln], key=lambda j: frame["left"][j])
                 lines.append(" ".join(data["text"][j].strip() for j in idx))
                 confs.extend(float(data["conf"][j]) for j in idx)
-                top = min(data["top"][j] for j in idx)
-                bottom = max(data["top"][j] + data["height"][j] for j in idx)
-                line_heights.append((bottom - top) * scale)
+                line_heights.append((max(frame["top"][j] + frame["height"][j] for j in idx)
+                                     - min(frame["top"][j] for j in idx)) * scale)
                 xs0.append(min(data["left"][j] for j in idx))
                 xs1.append(max(data["left"][j] + data["width"][j] for j in idx))
-                ys0.append(top)
-                ys1.append(bottom)
+                ys0.append(min(data["top"][j] for j in idx))
+                ys1.append(max(data["top"][j] + data["height"][j] for j in idx))
             mean_conf = statistics.fmean(confs) if confs else 0.0
             elements.append(
                 Element(

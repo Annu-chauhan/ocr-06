@@ -132,9 +132,9 @@ def _parse_spying(path: Path, settings):
     calls: list[pymupdf.Rect | None] = []
     original = parser.ocr.parse_region
 
-    def spy(page, doc_id, clip=None, diagnostics=None):
+    def spy(page, doc_id, clip=None, diagnostics=None, **kwargs):
         calls.append(clip)
-        return original(page, doc_id, clip, diagnostics=diagnostics)
+        return original(page, doc_id, clip, diagnostics=diagnostics, **kwargs)
 
     parser.ocr.parse_region = spy
     return parser.parse(path, det), calls

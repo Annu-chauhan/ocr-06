@@ -16,6 +16,7 @@ from src.detection.page_detector import BACKGROUND_MIN_COVERAGE
 from src.models.detection import DocumentDetection, PageDetection, PageType
 from src.models.elements import (
     OCR_UNRELIABLE_PAGE,
+    BoundingBox,
     DocumentExtraction,
     Element,
     ElementType,
@@ -23,6 +24,7 @@ from src.models.elements import (
     PageExtraction,
 )
 from src.parsing.digital import DigitalParser
+from src.parsing.figures import build_figures
 from src.parsing.ocr import OCRError, OCRParser
 
 logger = logging.getLogger(__name__)
@@ -107,8 +109,14 @@ def dedupe_ocr(ocr: list[Element], digital_text: list[Element]) -> list[Element]
     return kept + kept_texts
 
 
-def ocr_page_quality(elements: list[Element], unreliable_page_below: float) -> dict | None:
-    """Word-weighted OCR confidence of a page (None when the page has no OCR output)."""
+def ocr_page_quality(elements: list[Element], unreliable_page_below: float,
+                     regions: list[dict] | None = None) -> dict | None:
+    """Word-weighted OCR confidence of a page (None when the page has no OCR output).
+
+    Tesseract's own engine confidence, not accuracy: each element's confidence is the mean of its word
+    confidences (words with conf -1 or empty text are ignored at OCR time), and the page value is the
+    word-weighted mean of those, i.e. the mean over all of the page's words. `regions` (optional, one dict per
+    OCR pass) adds diagnostics: PSM, DPI, preprocessing steps and timings; existing keys keep their meaning."""
     ocr = [e for e in elements if e.source == ExtractionSource.TESSERACT and "ocr_word_count" in e.attributes]
     words = sum(int(e.attributes["ocr_word_count"]) for e in ocr)
     if not ocr or not words:
@@ -118,13 +126,78 @@ def ocr_page_quality(elements: list[Element], unreliable_page_below: float) -> d
         "mean_word_confidence": round(mean, 2), "words": words, "ocr_elements": len(ocr),
         "unreliable_elements": sum(bool(e.attributes.get("ocr_unreliable")) for e in ocr),
         "unreliable_page": mean < unreliable_page_below,
+        **(_ocr_diagnostics(regions) if regions else {}),
     }
 
 
-def reading_order(elements: list[Element]) -> list[Element]:
+def _ocr_diagnostics(regions: list[dict]) -> dict:
+    steps = sorted({s for r in regions for s in r.get("preprocessing", [])})
+    out = {
+        "psm": sorted({r["psm"] for r in regions}), "dpi": sorted({r["dpi"] for r in regions}),
+        "preprocessing": steps, "ocr_passes": len(regions),
+        "preprocess_seconds": round(sum(r.get("preprocess_ms", 0) for r in regions) / 1000, 3),
+        "ocr_seconds": round(sum(r.get("ocr_ms", 0) for r in regions) / 1000, 3),
+    }
+    orientations = [r["orientation"] for r in regions if r.get("orientation")]
+    if orientations:
+        out["orientation"] = orientations
+    fallbacks = [r["threshold_fallback"] for r in regions if r.get("threshold_fallback")]
+    if fallbacks:
+        out["threshold_fallback"] = fallbacks
+    return out
+
+
+def applied_page_rotation(elements: list[Element]) -> int:
+    """Clockwise rotation (90/180/270) that OCR orientation correction applied to this whole page, else 0.
+
+    Only a page whose text elements all come from OCR and all report the same applied rotation qualifies (a scanned
+    or OCR-fallback page with the opt-in PDFI_OCR_ORIENTATION). Mixed pages and region OCR never qualify."""
+    text = [e for e in elements if e.element_type != ElementType.IMAGE]
+    if not text or any(e.source != ExtractionSource.TESSERACT for e in text):
+        return 0
+    rotations = {int((e.attributes.get("ocr_orientation") or {}).get("applied") or 0) for e in text}
+    return rotations.pop() if len(rotations) == 1 and rotations <= {90, 180, 270} else 0
+
+
+def _upright_point(x: float, y: float, w: float, h: float, rotation: int) -> tuple[float, float]:
+    """Page-space point -> the upright (orientation-corrected) frame, for a page rotated clockwise by `rotation`."""
+    if rotation == 90:
+        return h - y, x
+    if rotation == 180:
+        return w - x, h - y
+    if rotation == 270:
+        return y, w - x
+    return x, y
+
+
+def upright_box(c: BoundingBox, w: float, h: float, rotation: int) -> BoundingBox:
+    """A page-space box in the upright frame of a page rotated clockwise by `rotation` (page size w x h)."""
+    pts = [_upright_point(x, y, w, h, rotation) for x, y in ((c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1))]
+    return BoundingBox(x0=min(p[0] for p in pts), y0=min(p[1] for p in pts),
+                       x1=max(p[0] for p in pts), y1=max(p[1] for p in pts))
+
+
+def element_upright_rotation(e: Element) -> int:
+    """The rotation of the upright frame an element was ordered in (S6, opt-in), else 0."""
+    if not e.attributes.get("reading_order_frame"):
+        return 0
+    return int((e.attributes.get("ocr_orientation") or {}).get("applied") or 0)
+
+
+def reading_order(elements: list[Element], page_size: tuple[float, float] | None = None,
+                  rotation: int = 0) -> list[Element]:
+    """Top-to-bottom, then left-to-right. With a rotation (opt-in PDFI_OCR_UPRIGHT_LAYOUT) the order is taken
+    in the upright frame of the orientation-corrected page; coordinates stay in page space either way."""
+    upright = bool(rotation and page_size)
+
     def key(e: Element) -> tuple[float, float]:
         c = e.coordinates
-        return (round(c.y0, 0), c.x0) if c else (float("inf"), float("inf"))
+        if not c:
+            return (float("inf"), float("inf"))
+        if not upright:
+            return (round(c.y0, 0), c.x0)
+        u = upright_box(c, page_size[0], page_size[1], rotation)
+        return (round(u.y0, 0), u.x0)
 
     return sorted(elements, key=key)
 
@@ -135,9 +208,10 @@ class DocumentParser:
         self.digital = DigitalParser()
         self.ocr = OCRParser(settings)
 
-    def _ocr(self, page: pymupdf.Page, doc_id: str, warnings: list[str], clip: pymupdf.Rect | None = None) -> list[Element]:
+    def _ocr(self, page: pymupdf.Page, doc_id: str, warnings: list[str], clip: pymupdf.Rect | None = None,
+             stats: list[dict] | None = None) -> list[Element]:
         try:
-            return self.ocr.parse_region(page, doc_id, clip, diagnostics=warnings)
+            return self.ocr.parse_region(page, doc_id, clip, diagnostics=warnings, stats=stats)
         except OCRError as exc:
             warnings.append(f"ocr_failed: {exc}")
             logger.error("%s page %d: %s", doc_id, page.number + 1, exc)
@@ -149,14 +223,16 @@ class DocumentParser:
         warnings: list[str] = []
         elements: list[Element] = []
         sources: set[ExtractionSource] = set()
+        ocr_stats: list[dict] = []  # one entry per OCR pass on this page (diagnostics only)
+        vector_figures: list[dict] = []  # S3: vector figure candidates from the digital parser
 
         if det.page_type in (PageType.DIGITAL, PageType.MIXED, PageType.UNKNOWN):
-            digital, w = self.digital.parse_page(page, plumber_page, doc_id)
+            digital, w = self.digital.parse_page(page, plumber_page, doc_id, figure_candidates=vector_figures)
             warnings += w
             elements += digital
 
         if det.page_type == PageType.SCANNED:
-            elements = self._ocr(page, doc_id, warnings)
+            elements = self._ocr(page, doc_id, warnings, stats=ocr_stats)
         elif det.page_type == PageType.MIXED:
             # OCR only meaningful content images, each pixel once; drop OCR output that repeats
             # digital text or other OCR output.
@@ -177,7 +253,7 @@ class DocumentParser:
             merged = merge_regions(regions)
             ocr_out: list[Element] = []
             for rect in merged:
-                for o in self._ocr(page, doc_id, warnings, clip=rect):
+                for o in self._ocr(page, doc_id, warnings, clip=rect, stats=ocr_stats):
                     o.attributes["ocr_region"] = [round(v, 1) for v in rect]
                     ocr_out.append(o)
             kept = dedupe_ocr(ocr_out, digital_text)
@@ -190,19 +266,29 @@ class DocumentParser:
         elif det.page_type == PageType.UNKNOWN:
             text_chars = sum(len(e.content) for e in elements if e.element_type != ElementType.IMAGE)
             if text_chars < self.settings.detect_min_text_chars:
-                ocr_elements = self._ocr(page, doc_id, warnings)
+                ocr_elements = self._ocr(page, doc_id, warnings, stats=ocr_stats)
                 warnings.append(f"UNKNOWN page resolved by OCR fallback ({len(ocr_elements)} blocks)")
                 elements = [e for e in elements if e.element_type == ElementType.IMAGE] + ocr_elements
             else:
                 warnings.append("UNKNOWN page resolved by digital extraction")
 
-        ordered = reading_order(elements)
+        rotation = applied_page_rotation(elements) if self.settings.ocr_upright_layout else 0
+        ordered = reading_order(elements, (page.rect.width, page.rect.height), rotation)
+        if rotation:  # S6: marks the page for the structure pass (no column detection in the rotated frame)
+            for el in ordered:
+                el.attributes["reading_order_frame"] = f"upright_{rotation}cw"
         for i, el in enumerate(ordered, start=1):
             el.element_id = make_element_id(doc_id, det.page_number, i)
             sources.add(el.source)
         if not any(e.element_type != ElementType.IMAGE for e in ordered):
             warnings.append("no_text_extracted")
-        quality = ocr_page_quality(ordered, self.settings.ocr_unreliable_page_confidence)
+        try:  # S3: page-level figure entities; additive, they only reference elements by ID
+            figures = build_figures(page, ordered, vector_figures, doc_id, det.page_number)
+        except Exception as exc:
+            warnings.append(f"figure_entities_failed: {exc}")
+            logger.warning("%s page %d: figure entities failed: %s", doc_id, det.page_number, exc)
+            figures = []
+        quality = ocr_page_quality(ordered, self.settings.ocr_unreliable_page_confidence, ocr_stats)
         if quality and quality["unreliable_page"]:
             warnings.append(
                 f"{OCR_UNRELIABLE_PAGE}: mean OCR word confidence {quality['mean_word_confidence']:.0f} < "
@@ -220,6 +306,7 @@ class DocumentParser:
             sources_used=sorted(sources),
             warnings=warnings,
             ocr_quality=quality,
+            figures=figures,
         )
 
     def parse(self, path: Path, detection: DocumentDetection) -> DocumentExtraction:

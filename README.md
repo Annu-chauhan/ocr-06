@@ -255,6 +255,14 @@ never their content.
 | `PDFI_AUDIT_LOG_ENABLED` | `true` | Write `logs/audit.log` |
 | `PDFI_GROUND_TRUTH_DIR` | `data/ground_truth` | Benchmark references (draft or verified) for Model Evaluation |
 
+### Real-world evaluation (human-verified)
+In the side-by-side review, each element has **Confirm / Correct / Uncertain / Unreviewable** controls. Verdicts are
+appended to `data/ground_truth/realworld/<document_id>.jsonl` (one record per action; history is never rewritten).
+The Quality dashboard's **REAL-WORLD EVALUATION** section computes accuracy, macro/weighted F1, per-class scores,
+a confusion matrix and page-type / document-type breakdowns **only** from these records, separately for documents
+with semantic labels and for older documents with layout types only. "Screen-level blind review" hides predictions on
+the review screen only (they remain visible elsewhere). Synthetic benchmark results are shown in a separate section.
+
 ### HTTP API
 
 | Method & path | Purpose |

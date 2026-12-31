@@ -9,6 +9,7 @@ pydantic>=2.7          # data contracts + LLM response validation
 pydantic-settings>=2.3 # typed configuration from env / .env
 pytesseract>=0.3.10    # Tesseract OCR wrapper (requires Tesseract binary)
 Pillow>=10.3           # image handoff to Tesseract + light preprocessing
+opencv-python-headless==5.1.0.95  # optional OCR preprocessing (NLM denoise, adaptive/Otsu threshold); CPU-only, no GUI; loaded only when enabled
 numpy==2.1.3           # pinned for pandas (see note)
 pandas==2.2.3          # tabular transformation, CSV/Excel output
 openpyxl>=3.1          # Excel writer engine for pandas

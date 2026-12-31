@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PDF Document Intelligence</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/styles.css?v=20261209g">
+  <link rel="stylesheet" href="/static/styles.css?v=20261216b">
 </head>
 <body>
   <header class="topbar">
@@ -20,6 +20,7 @@
       <a href="#/" data-view="home">Documents</a>
       <a href="#/dashboard" data-view="dashboard">KPI dashboard</a>
       <a href="#/evaluation" data-view="evaluation">Model Evaluation &amp; Benchmarking</a>
+      <a href="#/quality" data-view="quality">Quality dashboard</a>
       <a href="#/privacy" data-view="privacy">Privacy &amp; security</a>
     </nav>
     <div id="health" class="health" aria-live="polite"><span class="pill muted">checking services…</span></div>
@@ -39,6 +40,7 @@
   <section id="view-dashboard" class="view" hidden></section>
   <section id="view-privacy" class="view" hidden></section>
   <section id="view-evaluation" class="view" hidden></section>
+  <section id="view-quality" class="view" hidden></section>
 
   <main id="view-home" class="layout view">
     <aside class="sidebar">
@@ -113,6 +115,8 @@
   <script src="/static/dashboard.js?v=20261209g"></script>
   <script src="/static/privacy.js?v=20261209g"></script>
   <script src="/static/evaluation.js?v=20261209g"></script>
-  <script src="/static/review.js?v=20261209g"></script>
+  <script src="/static/realworld.js?v=20261216b"></script>
+  <script src="/static/quality.js?v=20261221b"></script>
+  <script src="/static/review.js?v=20261216b"></script>
 </body>
 </html>

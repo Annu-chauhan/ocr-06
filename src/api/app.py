@@ -21,6 +21,8 @@ from src import __version__
 from src.api.benchmark import build_benchmark_router
 from src.api.kpis import build_kpi_router
 from src.api.privacy import build_privacy_router
+from src.api.quality import build_quality_router
+from src.api.realworld import build_realworld_router
 from src.api.review import build_review_router
 from src.api.uploads import UploadError, is_valid_document_id, store_upload, stored_pdf, upload_dir_for
 from src.config.settings import Settings, get_settings
@@ -83,6 +85,8 @@ def create_app(settings: Settings | None = None, pipeline_factory: PipelineFacto
     app.include_router(build_kpi_router(settings, registry))
     app.include_router(build_benchmark_router(settings, registry, audit))
     app.include_router(build_privacy_router(settings, registry, audit, get_network_monitor()))
+    app.include_router(build_quality_router(settings, registry))  # S7: read-only evaluation dashboard
+    app.include_router(build_realworld_router(settings, registry, audit))  # real-world human-verified evaluation
 
     def _uploaded_or_404(document_id: str) -> None:
         if not is_valid_document_id(document_id) or not upload_dir_for(settings, document_id).is_dir():

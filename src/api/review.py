@@ -139,8 +139,11 @@ def review_elements(settings: Settings, document_id: str, pdf_path: Path | None)
                     "table_rows": attrs.get("rows"),
                     "key_values": [{"key": p.get("key"), "value": p.get("value")} for p in attrs.get("pairs", [])] or None,
                     "heading_level": attrs.get("heading_level"),
-                    "flags": [f for f in ("image_text", "ocr_unreliable", "heading_suppressed", "toc_entries")
-                              if attrs.get(f)],
+                    # Separate semantic pass (null for documents processed before it existed)
+                    "semantic_label": attrs.get("semantic_label"),
+                    "semantic_reason": attrs.get("semantic_reason"),
+                    "flags": [f for f in ("image_text", "ocr_unreliable", "heading_suppressed", "toc_entries",
+                                          "figure_text") if attrs.get(f)],
                 })
         return {"document_id": document_id, "count": len(out), "elements": out}
 

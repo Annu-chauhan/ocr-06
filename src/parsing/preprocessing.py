@@ -1,13 +1,17 @@
-"""Optional OCR image preprocessing (numpy + Pillow only; every step is off by default).
+"""Optional OCR image preprocessing (every step is off by default).
 
-Order, when enabled (see Settings): ruled-line removal -> median denoise -> deskew -> adaptive threshold.
-Deskewing rotates the image; `unrotate_box` maps OCR word boxes back to the un-rotated image so
-element coordinates keep their meaning (PDF page space).
+Order, when enabled (see Settings): ruled-line removal -> orientation (90/180/270) -> denoise (median or
+Non-Local Means) -> deskew -> threshold (Sauvola, adaptive Gaussian/Mean or Otsu) -> optional fallback to
+the grayscale image when the threshold looks damaging. Median, deskew and Sauvola use numpy + Pillow; the
+OpenCV methods live in src/parsing/image_ops.py and are loaded only when enabled.
+Orientation and deskew rotate the image; `map_box_to_original` maps OCR word boxes back to the original
+image so element coordinates keep their meaning (PDF page space).
 """
 
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -15,6 +19,7 @@ import pymupdf
 from PIL import Image, ImageFilter
 
 from src.config.settings import Settings
+from src.parsing import image_ops
 from src.parsing.ruling import DARK, remove_all_rule_lines
 
 DESKEW_ANALYSIS_WIDTH = 1000  # px: skew is estimated on a downscaled copy (angle is scale-invariant)
@@ -25,6 +30,11 @@ class Preprocessed:
     image: np.ndarray
     steps: list[str] = field(default_factory=list)
     skew_angle: float = 0.0  # degrees the image was rotated (counter-clockwise); 0 = not rotated
+    orientation: int = 0  # degrees CLOCKWISE applied to make text upright (0/90/180/270); 0 = not rotated
+    oriented_size: tuple[int, int] | None = None  # (width, height) after orientation, for box mapping
+    orientation_info: dict | None = None  # OSD result when orientation detection ran (applied or not)
+    threshold_fallback: str | None = None  # why the threshold was rejected (grayscale kept); None otherwise
+    timings_ms: dict[str, float] = field(default_factory=dict)  # per enabled step
 
 
 def tesseract_config(settings: Settings) -> str:
@@ -124,22 +134,80 @@ def unrotate_box(left: float, top: float, width: float, height: float, angle: fl
     return x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0)
 
 
+def map_box_to_original(left: float, top: float, width: float, height: float,
+                        prep: Preprocessed) -> tuple[float, float, float, float]:
+    """Box in the final preprocessed image -> box in the image before orientation/deskew (undo in reverse)."""
+    if prep.skew_angle:
+        size = (prep.image.shape[1], prep.image.shape[0])
+        left, top, width, height = unrotate_box(left, top, width, height, prep.skew_angle, size)
+    if prep.orientation and prep.oriented_size:
+        left, top, width, height = image_ops.unorient_box(left, top, width, height, prep.orientation,
+                                                          prep.oriented_size)
+    return left, top, width, height
+
+
 def apply_optional_steps(gray: np.ndarray, settings: Settings, dpi: int) -> Preprocessed:
     """Run the enabled optional steps. With default settings the image is returned unchanged."""
     out = Preprocessed(image=gray)
+
+    def timed(name: str, t0: float) -> None:
+        out.timings_ms[name] = round((time.perf_counter() - t0) * 1000, 1)
+
     if settings.ocr_remove_rule_lines:
+        t0 = time.perf_counter()
         out.image = remove_all_rule_lines(out.image, dpi)
         out.steps.append("remove_rule_lines")
+        timed("remove_rule_lines", t0)
+    if settings.ocr_orientation:
+        t0 = time.perf_counter()
+        o = image_ops.detect_orientation(out.image, settings.ocr_orientation_min_confidence,
+                                         settings.ocr_orientation_max_side)
+        out.orientation_info = {"status": o.status, "detected": o.detected, "confidence": o.confidence,
+                                "applied": o.rotate}
+        if o.rotate:
+            out.image = image_ops.orient(out.image, o.rotate)
+            out.orientation = o.rotate
+            out.oriented_size = (out.image.shape[1], out.image.shape[0])
+        out.steps.append(f"orientation_{o.rotate}cw" if o.rotate else f"orientation_{o.status}")
+        timed("orientation", t0)
     if settings.ocr_denoise:
-        out.image = median_denoise(out.image, settings.ocr_denoise_kernel)
-        out.steps.append(f"median_denoise_{settings.ocr_denoise_kernel}")
+        t0 = time.perf_counter()
+        if settings.ocr_denoise_method == "nlm":
+            out.image = image_ops.nlm_denoise(out.image, settings.ocr_nlm_h, settings.ocr_nlm_template_window,
+                                              settings.ocr_nlm_search_window)
+            out.steps.append(f"nlm_denoise_h{settings.ocr_nlm_h:g}_t{settings.ocr_nlm_template_window}"
+                             f"_s{settings.ocr_nlm_search_window}")
+        else:
+            out.image = median_denoise(out.image, settings.ocr_denoise_kernel)
+            out.steps.append(f"median_denoise_{settings.ocr_denoise_kernel}")
+        timed("denoise", t0)
     if settings.ocr_deskew:
+        t0 = time.perf_counter()
         angle = estimate_skew(out.image, settings.ocr_deskew_max_angle, settings.ocr_deskew_step)
         if abs(angle) >= settings.ocr_deskew_step / 2:
             out.image = rotate(out.image, angle)
             out.skew_angle = angle
         out.steps.append(f"deskew_{angle:+.2f}deg")
+        timed("deskew", t0)
     if settings.ocr_adaptive_threshold:
-        out.image = sauvola(out.image, settings.ocr_threshold_window, settings.ocr_threshold_k)
-        out.steps.append(f"sauvola_w{settings.ocr_threshold_window}_k{settings.ocr_threshold_k}")
+        t0 = time.perf_counter()
+        before = out.image
+        method = settings.ocr_threshold_method
+        if method == "sauvola":
+            out.image = sauvola(out.image, settings.ocr_threshold_window, settings.ocr_threshold_k)
+            out.steps.append(f"sauvola_w{settings.ocr_threshold_window}_k{settings.ocr_threshold_k}")
+        else:
+            out.image = image_ops.cv_threshold(out.image, method, settings.ocr_threshold_window,
+                                               settings.ocr_threshold_c)
+            out.steps.append("otsu" if method == "otsu"
+                             else f"{method}_w{settings.ocr_threshold_window}_c{settings.ocr_threshold_c:g}")
+        timed("threshold", t0)
+        if settings.ocr_threshold_fallback:
+            t0 = time.perf_counter()
+            reason = image_ops.threshold_damage(before, out.image)
+            if reason:
+                out.image = before
+                out.threshold_fallback = reason
+                out.steps.append("threshold_fallback_grayscale")
+            timed("threshold_check", t0)
     return out

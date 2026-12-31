@@ -394,14 +394,14 @@ async function login(ev) {
 }
 
 // ---------------- views ----------------
-// Hash routes: #/  ·  #/dashboard  ·  #/evaluation[/<document_id>]  ·  #/privacy  ·  #/review/<document_id>[/<page>[/<element_id> | /page]]
+// Hash routes: #/  ·  #/dashboard  ·  #/evaluation[/<document_id>]  ·  #/quality  ·  #/privacy  ·  #/review/<document_id>[/<page>[/<element_id> | /page]]
 const reviewHref = (id, page, elementId) =>
   `#/review/${encodeURIComponent(id)}/${page || 1}${elementId ? `/${encodeURIComponent(elementId)}` : ""}`;
 
 function route() {
   const parts = location.hash.replace(/^#\/?/, "").split("/").map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
   const view = parts[0] === "review" && parts[1] ? "review"
-    : ["dashboard", "privacy", "evaluation"].includes(parts[0]) ? parts[0] : "home";
+    : ["dashboard", "privacy", "evaluation", "quality"].includes(parts[0]) ? parts[0] : "home";
   document.querySelectorAll(".view").forEach((v) => { v.hidden = v.id !== `view-${view}`; });
   document.querySelectorAll(".topnav a").forEach((a) => {
     a.classList.toggle("active", a.dataset.view === view);
@@ -416,6 +416,7 @@ function route() {
     if (view === "dashboard") Dashboard.show();
     if (view === "privacy") Privacy.show();
     if (view === "evaluation") Evaluation.show(parts[1] || null);
+    if (view === "quality") Quality.show();
   } catch (e) {  // e.g. a view script failed to load: say so instead of silently doing nothing
     console.error(e);
     $(`#view-${view}`).replaceChildren(h("div", { class: "page" }, h("div", { class: "card" },

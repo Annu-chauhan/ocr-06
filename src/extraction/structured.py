@@ -6,8 +6,9 @@ import re
 
 from src.layout.analyzer import parse_key_values
 from src.models.classification import Category, ClassificationResult
-from src.models.elements import Element, ElementType
-from src.models.records import KeyValueRecord, Provenance, RawStructuredRecord, StructuredOutput, TableRecord
+from src.models.elements import Element, ElementType, Figure
+from src.models.records import (FigureRecord, KeyValueRecord, Provenance, RawStructuredRecord, StructuredOutput,
+                                TableRecord)
 
 NUMERIC_CELL = re.compile(r"^[\s$€£₹(]*[-+]?[\d.,]+%?\)?\s*$")
 COLUMN_SPLIT = re.compile(r"\s{2,}|\t+")
@@ -49,10 +50,31 @@ def _table(e: Element, rows: list[list[str | None]], index: int) -> TableRecord:
     return TableRecord(provenance=provenance(e), table_index=index, header=header, rows=body, header_inferred=inferred)
 
 
+def figure_records(figures: list[Figure], elements: list[Element]) -> list[FigureRecord]:
+    """FigureRecord per figure entity (S3), with caption text and each figure-text element's role."""
+    by_id = {e.element_id: e for e in elements}
+    out = []
+    for f in figures:
+        cap = by_id.get(f.caption_element_id) if f.caption_element_id else None
+        out.append(FigureRecord(
+            figure_id=f.figure_id, page_number=f.page_number, kind=f.kind, chart_type=f.chart_type, source=f.source,
+            coordinates=f.bbox, caption=cap.content.strip() if cap else None, caption_element_id=f.caption_element_id,
+            caption_position=f.caption_position, image_element_ids=list(f.image_element_ids),
+            text=[{"element_id": i, "role": f.text_roles.get(i, "label"), "text": by_id[i].content}
+                  for i in f.text_element_ids if i in by_id],
+            reasons=list(f.reasons)))
+    return out
+
+
 def extract_structured(
-    document_id: str, elements: list[Element], results: dict[str, ClassificationResult]
+    document_id: str, elements: list[Element], results: dict[str, ClassificationResult],
+    figures: list[Figure] | None = None,
 ) -> StructuredOutput:
+    """figures (S3, optional): page-level figure entities, written to StructuredOutput.figures."""
     out = StructuredOutput(document_id=document_id)
+    by_id = {e.element_id: e for e in elements}
+    if figures:
+        out.figures = figure_records(figures, elements)
     for e in elements:
         r = results.get(e.element_id)
         if r is None or r.category != Category.STRUCTURED:
@@ -60,7 +82,11 @@ def extract_structured(
         if e.attributes.get("ocr_unreliable"):  # kept in UnstructuredOutput.unreliable_ocr (+ review), not parsed
             continue
         if e.element_type == ElementType.TABLE and e.attributes.get("rows"):
-            out.tables.append(_table(e, e.attributes["rows"], len(out.tables) + 1))
+            table = _table(e, e.attributes["rows"], len(out.tables) + 1)
+            cap = by_id.get(e.attributes.get("caption_element_id") or "")
+            if cap is not None:  # S3: caption directly above / below the table
+                table.caption, table.caption_element_id = cap.content.strip(), cap.element_id
+            out.tables.append(table)
             continue
 
         lines = e.attributes.get("lines") or [ln for ln in e.content.splitlines() if ln.strip()]

@@ -246,8 +246,9 @@ class Pipeline:
 
             stage = "extraction"
             with self._stage(timer, trace, on_stage, "extraction"):
-                structured = extract_structured(doc_id, elements, results)
-                unstructured = extract_unstructured(doc_id, elements, results, title=meta.title)
+                figures = extraction.figures  # S3: page-level figure entities (additive output)
+                structured = extract_structured(doc_id, elements, results, figures=figures)
+                unstructured = extract_unstructured(doc_id, elements, results, title=meta.title, figures=figures)
             produced["structured"] = structured.model_dump(mode="json")
             produced["unstructured"] = unstructured.model_dump(mode="json")
 
@@ -273,7 +274,7 @@ class Pipeline:
                 if self.overwrite:
                     for moved in self.writer.archive_existing(doc_id):
                         logger.info("Superseded previous output -> %s", moved)
-                if structured.tables or structured.key_values or structured.raw_records:
+                if structured.tables or structured.key_values or structured.raw_records or structured.figures:
                     outputs += self.writer.write_structured(structured)
                 if unstructured.sections or unstructured.page_furniture or unstructured.unreliable_ocr:
                     outputs += self.writer.write_unstructured(unstructured)

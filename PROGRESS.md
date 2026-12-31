@@ -576,6 +576,78 @@ extraction that must be confirmed item by item.
   passed** (463 unit + 47 stress).
 - No `.env` change, no paid calls, no reprocessing.
 
+## Layout Phase 1: E1, E2, semantic labels (approved 2026-12-14; code + tests only, no reprocessing)
+- E1 (`layout/analyzer.py`): repeated header/footer text counts only inside the top/bottom 12% zones, so chart
+  numbers mid-page no longer match a digit-masked page-number signature ("#").
+- E2 (`parsing/digital.py`, `layout/analyzer.py`, `classification/rules.py`, `extraction/unstructured.py`):
+  figure areas from vector drawings (grouped paths; rules-only tables, frames, backgrounds and long separators
+  excluded; widened 16 pt for axis labels) and embedded images. Short figure text (and short rotated text) becomes
+  PARAGRAPH with `figure_text: true`, never HEADING/HEADER/FOOTER/KEY_VALUE; rule-classified UNSTRUCTURED (0.8, no
+  LLM); kept in `page_furniture` and a "Figure text" section of the Markdown/TXT exports.
+- Semantic labels (`layout/semantic.py`, separate pass): `attributes.semantic_label` / `semantic_reason`
+  (TITLE, HEADING_1-3, AUTHOR, AFFILIATION, EMAIL, ABSTRACT, CAPTION, EQUATION, PAGE_NUMBER, FIGURE_TEXT, else the
+  layout type). Never changes element_type, IDs, coordinates or content; `heading_level` unchanged. Shown on review
+  cards; `semantic_label` added to the elements API.
+- Baseline: 11 synthetic PDFs / 140 elements, before vs after: 0 differences (IDs, coordinates, content, types,
+  categories, rule confidence, heading_level).
+- Tests: +29 (`tests/test_layout_semantics.py`); full suite 582 passed, 2 deselected (live Redis/Ollama).
+- Not done: verification on real documents (no reprocessing approved); server restart; browser test of the card.
+
+## Layout Phase 2: E3-E6 reading structure (approved 2026-12-14; code + tests only, no reprocessing)
+- E3 (`parsing/digital.py`): `attributes.line_info` = visual lines (same-baseline fragments merged; bbox, size,
+  bold, bold lead text). `content` and `lines` unchanged.
+- E4 (`layout/structure.py`, separate pass after semantic labels): `reading_index` (page-local),
+  `reading_order_method` (`columns` | `geometric`), `reading_column`. Two-column order only with gutter evidence
+  (>= 2 multi-line paragraphs / 150 chars per side, side by side, nothing narrow crossing); otherwise the stored
+  geometric order. Element list, IDs and coordinates unchanged.
+- E5: `continues_from` / `continued_by` / `continuation_reason` (page_break, column_break, interrupted, line_split)
+  only for open-ended -> lowercase-start paragraphs with the same label and font. JSON keeps both elements;
+  Markdown/TXT join them.
+- E6: `runin_heading` (bold lead <= 8 words ending "." / ":") and `paragraph_breaks` (run-in, first-line indent,
+  short line ending a sentence). Unstructured JSON adds optional `parts`; Markdown bolds run-in headings.
+- Rule-only tables: detection only (`rule_table_candidate` on existing elements); no new elements or derived tables.
+- `structured.py` unchanged (table_index order kept).
+- Baseline: 13 synthetic PDFs / 203 elements: 0 differences (IDs, coordinates, content, types, categories, rule
+  confidence, heading_level); Markdown/TXT byte-identical for all 11 single-column documents.
+- Tests: +39 (`tests/test_layout_reading_order.py`); full suite 621 passed, 2 deselected (live Redis/Ollama), run
+  after the OCR benchmark finished.
+- Limitation: the unstructured output's `title` (first level-1 heading) is now taken in reading order, so on
+  two-column pages it can differ from the earlier geometric choice.
+- Benchmark caveat: Phase 2 test runs overlapped the `adaptive_gaussian` and `adaptive_mean` configurations of
+  `ocr_run_20261214T061510420065`; their timings are unreliable (CER/WER unaffected). Earlier overlaps: `psm4` and
+  `adaptive_threshold` (document reprocessing), `psm11` (Phase 1 tests); `orientation`'s 2383 s is unexplained.
+- Not done: real-document verification (no reprocessing approved); UI display (Phase 5); server restart.
+- Pre-existing, not changed: section headings equal to the document title are omitted from Markdown/TXT.
+
+## Classification S2: F1-F4, F8, F12, TITLE (approved 2026-12-15; code + tests only, no reprocessing)
+- F1/F2/F8 (`layout/analyzer.py`): colon titles may be headings (heading-sized font, >= 3-word mostly-letter
+  subtitle); captions are PARAGRAPH, never KEY_VALUE; non-repeated heading-sized text in the top margin is no longer
+  HEADER.
+- F3 (`layout/semantic.py`): abstract ends at the next heading/caption in its column or at a font-size change.
+- TITLE: new semantic label `PAGE_TITLE` (evaluation class TITLE); `TITLE` keeps its meaning (document title).
+  Requires a landscape-majority document or the same top heading on >= 80% of pages; numbered headings never.
+- F12 (`parsing/digital.py`): aligned numeric tick labels within 40 pt of a drawing area get figure_region
+  (`figure_region_match: "axis tick labels"`); the figure-text line limit counts visual lines.
+- F4 (`classification/rules.py`): only for elements the text rules leave below the threshold, semantic labels
+  TITLE/PAGE_TITLE/CAPTION/ABSTRACT/AUTHOR/AFFILIATION/EMAIL/EQUATION decide UNSTRUCTURED (0.8-0.85).
+- Ground truth (sem-gt-v1, 111 items; semantic_run_20261214T102436996042 -> semantic_run_20261215T053623728874):
+  accuracy 0.658 -> 0.811, macro-F1 0.545 -> 0.660, weighted-F1 0.645 -> 0.794; rule-decided category accuracy
+  0.928 (83) -> 1.000 (101); estimated LLM calls 25 -> 10; routing 77/79 -> 79/79; 17 fixed, 0 regressed.
+- Regression: 13 synthetic PDFs / 203 elements: IDs, coordinates, content unchanged; 26 intended field changes.
+- Tests: +36 (`tests/test_classification_fixes.py`, 26 fail on pre-S2 code); full suite 666 passed, 1 skipped.
+- Deferred: F13, F14, S3, S4, S5, S7. Not done: real-document verification, reprocessing, server restart.
+
+## Real-world evaluation, Phase A (approved 2026-12-16; code + tests only, no reprocessing)
+- Element-level human verification (confirmed / corrected decided by the server, uncertain, unreviewable),
+  append-only JSONL records with history, duplicate and conflict protection, reviewer-assigned document type.
+- Identity = page + text SHA-256 + exact coordinates + output fingerprint: current / carried_forward (counted,
+  flagged) / prediction_changed (re-verify, not counted) / stale (not counted).
+- Metrics rw-eval-v1 (taxonomy rw-tax-v1) computed from records only, per prediction source; combined view optional
+  with a warning; Wilson 95% intervals; "Not enough verified data" instead of 0. Extracted-element detection only.
+- Dashboard split into REAL-WORLD EVALUATION and SYNTHETIC BENCHMARK; snapshots in realworld_run_<ts>/.
+- Not measured yet: layout detection, reading order, continuity (Phase B), completeness and OCR CER/WER (Phase C).
+- Tests: 49 new; full suite 887 passed, 1 skipped (Redis not running), 1 pinned-asset test pending approval.
+
 ## Known limitations / remaining work
 - Upload UI: job status is in memory (lost on restart; document results persist, and documents caught mid-run are marked `interrupted` at the next start). Authentication is an optional single shared token (no per-user roles; plain HTTP, so loopback use only), and a single worker means uploads queue.
 1. Validate on **real customer PDFs**. Expect lower OCR and table accuracy. Deskew/denoise/adaptive DPI now exist as settings (off); enable only after `ocr-benchmark` and real-scan checks.
