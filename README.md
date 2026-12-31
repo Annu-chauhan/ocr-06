@@ -29,6 +29,10 @@ normalized extraction   Element{element_id, page, type, content, source, coordin
    │
    ▼
 layout         HEADING · PARAGRAPH · LIST · KEY_VALUE · TABLE · HEADER · FOOTER · IMAGE
+               + figures/charts, column-aware reading order, text tables (no ruling lines)
+               + semantic labels (separate pass; never changes type, ID or coordinates): TITLE, PAGE_TITLE,
+                 HEADING_1–3, AUTHOR, AFFILIATION, EMAIL, ABSTRACT, CAPTION, EQUATION, PAGE_NUMBER,
+                 FIGURE_TEXT, FOOTNOTE, METADATA, SIGNATURE, STAMP
    │
    ▼
 classification rules ──clear──────────────────────────────┐
@@ -51,14 +55,14 @@ validation  (Pydantic schemas, numbers, dates, missing, duplicates, encoding, pa
 | `src/ingestion` | Validation, hashing, document IDs, status registry, failure records |
 | `src/detection` | Page-level type detection with confidence and reasons |
 | `src/parsing` | Digital parser, OCR parser, ruled-table reconstruction, page routing |
-| `src/layout` | Element typing from coordinates, font size, patterns, repetition |
+| `src/layout` | Element typing, figures, reading order and columns, semantic labels |
 | `src/classification` | Rule classifier, versioned prompt, Ollama backend, orchestration service |
 | `src/cache` | Redis cache-aside for validated LLM results |
 | `src/extraction` | Structured/unstructured extraction and output writers |
 | `src/validation` | Structured, text and preservation validation; review routing |
 | `src/monitoring` | Logging, stage timings, classification/cache metrics |
 | `src/pipeline` | Orchestrator that wires the stages together |
-| `src/evaluation` | Synthetic ground-truth PDFs and the evaluation harness |
+| `src/evaluation` | Synthetic benchmarks (evaluation, OCR, semantic), verified-reference scoring, real-world evaluation, Quality dashboard data |
 
 ## Installation (Windows)
 
@@ -183,8 +187,8 @@ the local LLM are CPU-bound). Job status lives in memory, while document results
 
 ### Side-by-side review, KPI dashboard, privacy & security
 
-The top bar switches between **Documents**, **KPI dashboard** (`#/dashboard`) and **Privacy & security**
-(`#/privacy`). The **Side-by-side review** button on a processed document opens `#/review/<document_id>`.
+The top bar switches between **Documents**, **KPI dashboard** (`#/dashboard`), **Model Evaluation &
+Benchmarking** (`#/evaluation`), **Quality dashboard** (`#/quality`) and **Privacy & security** (`#/privacy`). The **Side-by-side review** button on a processed document opens `#/review/<document_id>`.
 
 - **Review:** the original PDF on the left, rendered page by page by the server (prev/next, "Page n of N", go-to,
   zoom, lazy thumbnails, text-layer search with hit boxes). The extracted elements are on the right, each with
@@ -261,7 +265,8 @@ appended to `data/ground_truth/realworld/<document_id>.jsonl` (one record per ac
 The Quality dashboard's **REAL-WORLD EVALUATION** section computes accuracy, macro/weighted F1, per-class scores,
 a confusion matrix and page-type / document-type breakdowns **only** from these records, separately for documents
 with semantic labels and for older documents with layout types only. "Screen-level blind review" hides predictions on
-the review screen only (they remain visible elsewhere). Synthetic benchmark results are shown in a separate section.
+the review screen only (they remain visible elsewhere). The Quality dashboard shows real-document data only; synthetic
+benchmark runs stay in `data/output/evaluation/` and in the `/api/quality/dashboard` response but are not displayed.
 
 ### HTTP API
 
@@ -280,10 +285,23 @@ the review screen only (they remain visible elsewhere). Synthetic benchmark resu
 | `GET`/`PUT /api/evaluation/documents/{id}/ground-truth` · `POST …/ground-truth/import` · `…/prefill` · `…/verify` | Read, save (draft), import (draft), prefill from extraction, verify a reference |
 | `POST /api/evaluation/documents/{id}/evaluate` · `GET …/runs` · `…/runs/{run_id}` · `…/compare?a=&b=` | Run an evaluation (verified reference only), run history, run details, comparison |
 | `GET /api/privacy` · `GET /api/documents/{id}/privacy` · `GET`/`POST /api/privacy/report` | Privacy items, per-document privacy, verification report (POST also saves it) |
+| `GET /api/quality/dashboard` | Quality dashboard data: real-document processing facts and stored evaluation runs (read-only) |
+| `GET /api/realworld/taxonomy` · `…/documents/{id}/annotations` · `…/history` · `POST …/elements/{element_id}/verify` · `POST …/document-type` · `GET /api/realworld/metrics` · `GET`/`POST /api/realworld/runs` · `GET …/runs/{run_id}` | Real-world evaluation: label set, review verdicts and history, metrics, saved snapshots |
 | `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/status` | Token sign-in (cookie), sign-out, whether a token is required |
 
 Errors return `{"error": code, "message": ...}`: 415 for a wrong extension or a non-PDF file, 400 for an empty file,
 413 for a file that's too large, 422 for a corrupted, encrypted or page-less PDF, and 404 for an unknown or invalid document ID.
+
+## Deployment (Docker, Vercel)
+
+- **Docker:** `docker compose up -d --build` starts the API and its own Redis. It refuses to start without
+  `PDFI_API_AUTH_TOKEN`, listens on `127.0.0.1:8020` (`PDFI_DOCKER_PORT`), reaches Ollama on the host through
+  `host.docker.internal` (`PDFI_DOCKER_OLLAMA_URL`) and keeps data, logs and the cache in Docker volumes.
+  `.dockerignore` keeps `.env`, documents and outputs out of the image.
+- **Vercel:** `index.py` exposes the same app (`create_app()`). `PDFI_API_AUTH_TOKEN` is required, and
+  `PDFI_API_ALLOWED_HOSTS` must include the deployment's domain. Data and logs default to `/tmp`, which is temporary:
+  uploads and outputs do not persist. Tesseract, Ollama and Redis are not part of the deployment; point
+  `PDFI_OLLAMA_BASE_URL` / `PDFI_REDIS_URL` at reachable services and check `GET /api/health` for what is available.
 
 ## Command line
 
@@ -306,6 +324,10 @@ Errors return `{"error": code, "message": ...}`: 415 for a wrong extension or a 
 # OCR configuration benchmark: synthetic + degraded PDFs only (no LLM, no Redis); every run writes a new
 # data/output/evaluation/ocr_run_<timestamp>/ (corpus/, results.json, summary.json, summary.md)
 .venv\Scripts\python.exe -m src.main ocr-benchmark [--configs my_configs.json]
+
+# semantic classification benchmark: synthetic labelled PDFs only (no LLM, no Redis); writes a new
+# data/output/evaluation/semantic_run_<timestamp>/
+.venv\Scripts\python.exe -m src.main semantic-benchmark [--label baseline]
 ```
 
 Synthetic sample PDFs (`src/evaluation/synthetic.py`) are used **only** by the automated tests and `evaluate`.
@@ -327,6 +349,7 @@ They are never part of the upload workflow.
 ```
 data/uploads/DOC_<id>/<original-name>.pdf   files uploaded through the UI/API (one folder per document ID)
 data/input/{digital,scanned,mixed}/   PDFs for CLI batch processing (subfolders are only for your organisation)
+data/ground_truth/realworld/DOC_<id>.jsonl   review verdicts (append-only) used by the real-world evaluation
 data/output/
   structured/    DOC_<id>.json  .csv (long format: one row per value, with provenance)  .xlsx (summary, key_values, table_N_pP, all_records)
   unstructured/  DOC_<id>.md  .txt  .json (sections with page and element references)
@@ -335,7 +358,8 @@ data/output/
   metadata/      DOC_<id>.json (status) · _pages.json (detection) · _normalized.json · _classification.json (per element) · _validation.json · _metrics.json · run_<ts>.json
   reports/       DOC_<id>_report.json / .txt: everything the UI shows + which stages completed, failed or were not executed
   superseded/    previous outputs moved aside by --force
-  evaluation/    evaluation reports
+  evaluation/    evaluation reports (ocr_run_<ts>/, semantic_run_<ts>/, benchmarks/<id>/<run>.json)
+  privacy/       privacy_report_<UTC>.json
 logs/pipeline.log    all log output, including one stage-trace summary line per document
 logs/failures.log    one line per failed document: failing stage + error, completed stages, stages not executed
 ```
@@ -366,7 +390,7 @@ Reading handwriting needs a handwriting-capable recognizer (deferred, P3).
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-The 463 tests cover the review API and coordinate mapping, verified by rendering (`tests/test_review_api.py`), operational KPIs (`tests/test_kpis.py`), benchmark lifecycle, scoring, runs and API (`tests/test_benchmark.py`), privacy reporting with local and mocked-external LLM scenarios (`tests/test_privacy.py`), host/origin/token checks, audit log and masking (`tests/test_security.py`), table-rule detection and the grid quality gate (`tests/test_ocr_tables.py`), decorative
+The 843 tests cover the review API and coordinate mapping, verified by rendering (`tests/test_review_api.py`), operational KPIs (`tests/test_kpis.py`), benchmark lifecycle, scoring, runs and API (`tests/test_benchmark.py`), privacy reporting with local and mocked-external LLM scenarios (`tests/test_privacy.py`), host/origin/token checks, audit log and masking (`tests/test_security.py`), table-rule detection and the grid quality gate (`tests/test_ocr_tables.py`), decorative
 backgrounds and OCR region merging/de-duplication (`tests/test_backgrounds.py`), Redis timeouts/retry/error accounting
 (`tests/test_redis_resilience.py`), per-document Redis checks, de-duplication, progress, interrupted documents and bounded
 LLM concurrency (`tests/test_classification_resilience.py`), settings documentation/precedence, invalid cache entries and
